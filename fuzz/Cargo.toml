@@ -1,0 +1,50 @@
+[package]
+name = "remote-agents-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+agent-client-protocol = { version = "5.6.1", default-features = false, features = ["unstable_protocol_v2", "unstable_llm_providers"] }
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+ra-acp = { path = "../crates/ra-acp" }
+ra-config = { path = "../crates/ra-config" }
+ra-proto = { path = "../crates/ra-proto" }
+ra-ssh = { path = "../crates/ra-ssh" }
+serde_json = "1.0"
+tokio = { version = "1.54", features = ["rt", "io-util"] }
+toml = "1.0"
+
+[[bin]]
+name = "mux_decode"
+path = "fuzz_targets/mux_decode.rs"
+doc = false
+
+[[bin]]
+name = "sanitize_text"
+path = "fuzz_targets/sanitize_text.rs"
+doc = false
+
+[[bin]]
+name = "acp_json"
+path = "fuzz_targets/acp_json.rs"
+doc = false
+
+[[bin]]
+name = "ssh_g_parse"
+path = "fuzz_targets/ssh_g_parse.rs"
+doc = false
+
+[[bin]]
+name = "registry_manifest"
+path = "fuzz_targets/registry_manifest.rs"
+doc = false
+
+[[bin]]
+name = "project_toml"
+path = "fuzz_targets/project_toml.rs"
+doc = false

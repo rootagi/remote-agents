@@ -1,0 +1,49 @@
+[package]
+name = "ra-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local CLI/TUI controller (`remote-agents`) for managing remote ACP coding agents over SSH"
+
+[features]
+default = []
+russh-transport = ["ra-ssh/russh-transport"]
+native-codex = []
+
+[[bin]]
+name = "remote-agents"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+ra-config.workspace = true
+ra-proto.workspace = true
+ra-ssh.workspace = true
+ratatui.workspace = true
+rpassword.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-std", "fs", "net", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+insta.workspace = true
+predicates.workspace = true
+proptest.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "ra-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Configuration schemas, agent registry profiles, XDG paths, secrets, and local context for remote-agents"
+
+[dependencies]
+directories.workspace = true
+keyring.workspace = true
+ra-proto.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

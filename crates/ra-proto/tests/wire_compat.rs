@@ -1,0 +1,347 @@
+use ra_proto::{
+    AcpProtocolPreference, AgentCapabilitiesSummary, AttachMode, AttachmentRef, AttachmentRole,
+    AuditAction, AuditEntry, AuthMode, BrokerEndpointInfo, BrokerLlmApi, BrokerProviderRequest,
+    DaemonRequest, DaemonResponse, FrameType, MUX_PROTOCOL_VERSION, MuxFrame,
+    NormalizedSessionEvent, PermissionDecision, PermissionMode, PermissionOptionKindLite,
+    PermissionOptionSummary, RpcEnvelope, RpcReply, SequencedEvent, SessionStatus, SessionSummary,
+    StreamOpenMeta, ToolCallKindLite, ToolCallStatusLite, WireError, WireErrorCode, WorktreeEntry,
+    WorktreeSpec, read_frame, write_frame,
+};
+use uuid::Uuid;
+
+#[test]
+fn mux_wire_binary_layout_big_endian_golden_header() {
+    let payload = b"hello".to_vec();
+    let frame = MuxFrame::raw(0x0102_0304, FrameType::StreamData, payload).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let wire = rt.block_on(async {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &frame).await.unwrap();
+        buf
+    });
+    assert_eq!(&wire[0..4], &5u32.to_be_bytes());
+    assert_eq!(&wire[4..8], &0x0102_0304u32.to_be_bytes());
+    assert_eq!(wire[8], FrameType::StreamData as u8);
+    assert_eq!(&wire[9..], b"hello");
+
+    let decoded = rt
+        .block_on(async { read_frame(&mut std::io::Cursor::new(&wire)).await.unwrap() })
+        .unwrap();
+    assert_eq!(decoded, frame);
+}
+
+#[test]
+fn backward_compatible_deserialization_of_stage2_json_payloads() {
+    // Stage 2 AgentCapabilitiesSummary without `llm_providers` defaults to false.
+    let v2_caps_json = r#"{
+        "protocol_version": 2,
+        "agent_name": "codex",
+        "agent_version": "2.12.1",
+        "load_session": true,
+        "resume_session": true,
+        "image_prompt": true,
+        "embedded_context": false,
+        "auth_methods": ["chatgpt"]
+    }"#;
+    let caps: AgentCapabilitiesSummary = serde_json::from_str(v2_caps_json).unwrap();
+    assert!(!caps.llm_providers);
+    assert_eq!(caps.protocol_version, 2);
+
+    // Stage 2 SessionCreate without `requested_session_id`, `auth_mode`, `native_codex`.
+    let stage2_create_json = r#"{
+        "SessionCreate": {
+            "agent_id": "claude",
+            "command": "claude-agent-acp",
+            "args": [],
+            "cwd": "/srv/app",
+            "additional_directories": [],
+            "permission_mode": "ask",
+            "extra_env": [],
+            "protocol_preference": "auto"
+        }
+    }"#;
+    let req: DaemonRequest = serde_json::from_str(stage2_create_json).unwrap();
+    match req {
+        DaemonRequest::SessionCreate {
+            requested_session_id,
+            auth_mode,
+            native_codex,
+            ..
+        } => {
+            assert!(requested_session_id.is_none());
+            assert_eq!(auth_mode, AuthMode::RemoteStorage);
+            assert!(!native_codex);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // Stage 2 SessionAttach without `mode` defaults to ReadOnly safely.
+    let sid = Uuid::nil();
+    let stage2_attach = format!(r#"{{"SessionAttach":{{"session_id":"{sid}","after_seq":12}}}}"#);
+    let attach_req: DaemonRequest = serde_json::from_str(&stage2_attach).unwrap();
+    match attach_req {
+        DaemonRequest::SessionAttach {
+            session_id,
+            after_seq,
+            mode,
+        } => {
+            assert_eq!(session_id, sid);
+            assert_eq!(after_seq, 12);
+            assert_eq!(mode, AttachMode::ReadOnly);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn golden_audit_jsonl_schema_matches_stage3_contract() {
+    let sid = Uuid::parse_str("01933d12-3456-7000-8000-000000000001").unwrap();
+    let actions = [
+        (AuditAction::SessionCreate, "session_create"),
+        (AuditAction::SessionResume, "session_resume"),
+        (AuditAction::SessionStop, "session_stop"),
+        (AuditAction::ClientAttach, "client_attach"),
+        (AuditAction::Takeover, "takeover"),
+        (AuditAction::PermissionDecision, "permission_decision"),
+        (AuditAction::AuthStatus, "auth_status"),
+        (AuditAction::AuthLogout, "auth_logout"),
+        (AuditAction::BrokerRegister, "broker_register"),
+        (AuditAction::WorktreeCreate, "worktree_create"),
+        (AuditAction::WorktreeRemove, "worktree_remove"),
+        (AuditAction::AttachmentStage, "attachment_stage"),
+    ];
+    for (action, snake) in actions {
+        let entry = AuditEntry {
+            timestamp_ms: 1_764_200_000_000,
+            host_id: "host123".into(),
+            actor_uid: 1000,
+            client_id: "cli-abc".into(),
+            action,
+            session_id: Some(sid),
+            detail: "ok".into(),
+        };
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["action"], snake);
+        assert_eq!(json["actor_uid"], 1000);
+        assert_eq!(json["host_id"], "host123");
+        let parsed: AuditEntry = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, entry);
+    }
+}
+
+#[test]
+fn golden_json_shapes_for_stage3_rpc_types() {
+    let sid = Uuid::parse_str("01933d12-3456-7000-8000-000000000002").unwrap();
+    let aid = Uuid::parse_str("01933d12-3456-7000-8000-000000000003").unwrap();
+
+    let hello = MuxFrame::encode(0, FrameType::Hello, &MUX_PROTOCOL_VERSION).unwrap();
+    let ver: u16 = hello.decode().unwrap();
+    assert_eq!(ver, 3);
+
+    let wt_req = DaemonRequest::WorktreeCreate {
+        repo_path: "/home/alice/repo".into(),
+        spec: WorktreeSpec {
+            name: Some("feat-1".into()),
+            branch: Some("feat/1".into()),
+            create_branch: true,
+        },
+    };
+    let wt_val = serde_json::to_value(&wt_req).unwrap();
+    assert_eq!(wt_val["WorktreeCreate"]["spec"]["name"], "feat-1");
+
+    let broker_req = DaemonRequest::BrokerRegister {
+        session_id: sid,
+        providers: vec![BrokerProviderRequest {
+            provider_id: "anthropic".into(),
+            api_type: BrokerLlmApi::Anthropic,
+            ephemeral_token: "tok_abc".into(),
+            upstream_base_url: None,
+        }],
+    };
+    let br_val = serde_json::to_value(&broker_req).unwrap();
+    assert_eq!(
+        br_val["BrokerRegister"]["providers"][0]["api_type"],
+        "anthropic"
+    );
+
+    let attached = DaemonResponse::SessionAttached {
+        session: SessionSummary {
+            ra_session_id: sid,
+            agent_id: "codex".into(),
+            upstream_session_id: Some("up_1".into()),
+            workspace_cwd: "/srv/app".into(),
+            title: None,
+            status: SessionStatus::Idle,
+            permission_mode: PermissionMode::Ask,
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            last_seq: 1,
+        },
+        events: vec![SequencedEvent {
+            session_id: sid,
+            seq: 1,
+            timestamp_ms: 101,
+            event: NormalizedSessionEvent::SessionCreated {
+                agent_id: "codex".into(),
+                upstream_session_id: "up_1".into(),
+                cwd: "/srv/app".into(),
+            },
+        }],
+        assigned_role: AttachmentRole::Observer,
+        controller_client_id: Some("ctrl-1".into()),
+    };
+    let att_json = serde_json::to_value(&attached).unwrap();
+    assert_eq!(att_json["SessionAttached"]["assigned_role"], "observer");
+
+    let meta = StreamOpenMeta::AttachmentUpload {
+        session_id: sid,
+        attachment_id: aid,
+        filename: "trace.log".into(),
+        mime_type: "text/plain".into(),
+        size_bytes: 2048,
+    };
+    let meta_frame = MuxFrame::encode(1, FrameType::StreamOpen, &meta).unwrap();
+    assert_eq!(meta_frame.decode::<StreamOpenMeta>().unwrap(), meta);
+}
+
+#[test]
+fn golden_stage3_normalized_events_and_errors_postcard_stability() {
+    let events = [
+        NormalizedSessionEvent::ControllerChanged {
+            new_controller: Some("client-2".into()),
+            reason: "takeover".into(),
+        },
+        NormalizedSessionEvent::DetachedByTakeover {
+            by_client: "client-2".into(),
+        },
+        NormalizedSessionEvent::BrokerDisconnected {
+            message: "workstation closed".into(),
+        },
+        NormalizedSessionEvent::ToolCallUpdate {
+            tool_call_id: "tc_1".into(),
+            title: Some("Edit main.rs".into()),
+            kind: Some(ToolCallKindLite::Edit),
+            status: Some(ToolCallStatusLite::Completed),
+            detail: None,
+            locations: vec!["src/main.rs".into()],
+        },
+        NormalizedSessionEvent::PermissionRequested {
+            approval_id: "apr_9".into(),
+            tool_call_id: "tc_9".into(),
+            title: "Run cargo test".into(),
+            kind: ToolCallKindLite::Execute,
+            locations: vec![".".into()],
+            options: vec![
+                PermissionOptionSummary {
+                    option_id: "y".into(),
+                    name: "Allow once".into(),
+                    kind: PermissionOptionKindLite::AllowOnce,
+                },
+                PermissionOptionSummary {
+                    option_id: "n".into(),
+                    name: "Reject".into(),
+                    kind: PermissionOptionKindLite::RejectOnce,
+                },
+            ],
+        },
+        NormalizedSessionEvent::PermissionResolved {
+            approval_id: "apr_9".into(),
+            decision: PermissionDecision::Selected("y".into()),
+        },
+    ];
+
+    for (i, ev) in events.into_iter().enumerate() {
+        let se = SequencedEvent {
+            session_id: Uuid::nil(),
+            seq: i as u64 + 1,
+            timestamp_ms: 500 + i as i64,
+            event: ev,
+        };
+        let frame = MuxFrame::encode(0, FrameType::SessionEvent, &se).unwrap();
+        let decoded: SequencedEvent = frame.decode().unwrap();
+        assert_eq!(decoded, se);
+    }
+
+    let err_reply = RpcReply {
+        request_id: 77,
+        response: Err(WireError::new(
+            WireErrorCode::Conflict,
+            "ReadOnly observer cannot send prompts",
+        )),
+    };
+    let f = MuxFrame::encode(0, FrameType::ControlResponse, &err_reply).unwrap();
+    assert_eq!(f.decode::<RpcReply>().unwrap(), err_reply);
+}
+
+#[test]
+fn worktree_entry_and_broker_endpoint_and_attachment_ref_compatibility() {
+    let entries = vec![
+        WorktreeEntry {
+            path: "/home/u/.local/share/remote-agents/worktrees/abc123/feat".into(),
+            branch: Some("feat/x".into()),
+            head: "0123456789abcdef".into(),
+            locked: false,
+        },
+        WorktreeEntry {
+            path: "/home/u/repo".into(),
+            branch: None,
+            head: "fedcba9876543210".into(),
+            locked: true,
+        },
+    ];
+    let resp = DaemonResponse::WorktreeList(entries.clone());
+    let f = MuxFrame::encode(
+        0,
+        FrameType::ControlResponse,
+        &RpcReply {
+            request_id: 1,
+            response: Ok(resp.clone()),
+        },
+    )
+    .unwrap();
+    let decoded: RpcReply = f.decode().unwrap();
+    assert_eq!(decoded.response.unwrap(), resp);
+
+    let req = DaemonRequest::SessionSendPromptWithAttachments {
+        session_id: Uuid::nil(),
+        text: "describe this image".into(),
+        attachments: vec![AttachmentRef {
+            remote_path: "/home/u/.local/state/remote-agents/h1/attachments/s1/a_pic.png".into(),
+            mime_type: "image/png".into(),
+            filename: "pic.png".into(),
+        }],
+    };
+    let env = RpcEnvelope {
+        request_id: 88,
+        request: req.clone(),
+    };
+    let rf = MuxFrame::encode(0, FrameType::ControlRequest, &env).unwrap();
+    assert_eq!(rf.decode::<RpcEnvelope>().unwrap().request, req);
+
+    let ready = DaemonResponse::BrokerReady {
+        session_id: Uuid::nil(),
+        endpoints: vec![BrokerEndpointInfo {
+            provider_id: "gemini".into(),
+            api_type: BrokerLlmApi::Gemini,
+            listen_url: "http://127.0.0.1:45555".into(),
+            env_var_name: "GEMINI_API_KEY".into(),
+            base_url_env_var: "GOOGLE_GEMINI_BASE_URL".into(),
+        }],
+    };
+    let bf = MuxFrame::encode(
+        0,
+        FrameType::ControlResponse,
+        &RpcReply {
+            request_id: 89,
+            response: Ok(ready.clone()),
+        },
+    )
+    .unwrap();
+    assert_eq!(bf.decode::<RpcReply>().unwrap().response.unwrap(), ready);
+    assert_eq!(
+        AcpProtocolPreference::default(),
+        AcpProtocolPreference::Auto
+    );
+}

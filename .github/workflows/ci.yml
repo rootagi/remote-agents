@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+env:
+  CARGO_TERM_COLOR: always
+  REMOTE_AGENTS_SKIP_ENV_PROBE: "1"
+
+jobs:
+  lint-and-test:
+    name: Format, Clippy & Workspace Tests (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - ""
+          - "--all-features"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev python3 git
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace ${{ matrix.features }} --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace ${{ matrix.features }} --no-fail-fast
+
+      - name: Compile benchmarks
+        run: cargo bench --workspace --no-run
+
+  docker-e2e:
+    name: Docker OpenSSH & Bastion E2E Harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run OpenSSH AllowTcpForwarding=no E2E
+        run: ./tests/e2e/run_docker_e2e.sh
+
+      - name: Run Multi-Client Takeover & Worktree E2E
+        run: ./tests/e2e/run_takeover_worktree_e2e.sh
+
+      - name: Run ProxyJump Bastion E2E
+        run: ./tests/e2e/run_bastion_e2e.sh

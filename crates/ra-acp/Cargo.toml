@@ -1,0 +1,31 @@
+[package]
+name = "ra-acp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ACP client runtime, capability inspection, provider configuration, and event normalization for remote-agents"
+
+[features]
+default = []
+native-codex = []
+
+[dependencies]
+agent-client-protocol.workspace = true
+futures.workspace = true
+ra-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util"] }

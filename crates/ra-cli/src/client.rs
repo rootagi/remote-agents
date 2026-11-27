@@ -1,0 +1,274 @@
+use crate::broker::BrokerStreamEvent;
+use anyhow::Context;
+use ra_proto::{
+    AttachmentRef, ChannelKind, DaemonRequest, DaemonResponse, FrameType, MAX_ATTACHMENT_BYTES,
+    MAX_STREAM_CHUNK_BYTES, MUX_PROTOCOL_VERSION, MuxFrame, RpcEnvelope, RpcReply, SequencedEvent,
+    StreamOpenMeta, read_frame, write_frame,
+};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use uuid::Uuid;
+
+type PendingRpcMap =
+    Arc<Mutex<HashMap<u64, oneshot::Sender<Result<DaemonResponse, ra_proto::WireError>>>>>;
+type BrokerTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<(u32, BrokerStreamEvent)>>>>;
+
+/// Multiplexed RPC, event-stream, attachment-upload, and Model B broker client connected to `remote-agentsd`.
+pub struct DaemonClient {
+    out_tx: mpsc::UnboundedSender<MuxFrame>,
+    pending: PendingRpcMap,
+    events_rx: Mutex<mpsc::UnboundedReceiver<SequencedEvent>>,
+    broker_tx_slot: BrokerTxSlot,
+    next_id: AtomicU64,
+    next_odd_channel: AtomicU32,
+    _io_tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl DaemonClient {
+    /// Wrap a bidirectional stream (SSH stdio bridge or local Unix socket) into a `DaemonClient`.
+    pub async fn connect_stream<R, W>(mut reader: R, mut writer: W) -> anyhow::Result<Self>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let hello = MuxFrame::encode(0, FrameType::Hello, &MUX_PROTOCOL_VERSION)?;
+        write_frame(&mut writer, &hello).await?;
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<MuxFrame>();
+        let (events_tx, events_rx) = mpsc::unbounded_channel::<SequencedEvent>();
+        let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+        let broker_tx_slot: BrokerTxSlot = Arc::new(Mutex::new(None));
+
+        let write_handle = tokio::spawn(async move {
+            while let Some(frame) = out_rx.recv().await {
+                if write_frame(&mut writer, &frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let pending_reader = Arc::clone(&pending);
+        let broker_slot_reader = Arc::clone(&broker_tx_slot);
+        let read_handle = tokio::spawn(async move {
+            while let Ok(Some(frame)) = read_frame(&mut reader).await {
+                match frame.frame_type {
+                    FrameType::ControlResponse => {
+                        if let Ok(reply) = frame.decode::<RpcReply>()
+                            && let Some(tx) = pending_reader.lock().await.remove(&reply.request_id)
+                        {
+                            let _ = tx.send(reply.response);
+                        }
+                    }
+                    FrameType::SessionEvent => {
+                        if let Ok(ev) = frame.decode::<SequencedEvent>() {
+                            let _ = events_tx.send(ev);
+                        }
+                    }
+                    FrameType::StreamOpen
+                    | FrameType::StreamData
+                    | FrameType::StreamClose
+                    | FrameType::StreamError => {
+                        if ChannelKind::classify(frame.channel_id) == ChannelKind::DaemonBroker
+                            && let Some(tx) = broker_slot_reader.lock().await.as_ref().cloned()
+                        {
+                            let ev = match frame.frame_type {
+                                FrameType::StreamOpen => {
+                                    if let Ok(meta) = frame.decode::<StreamOpenMeta>() {
+                                        Some(BrokerStreamEvent::Open(meta))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                FrameType::StreamData => {
+                                    Some(BrokerStreamEvent::Data(frame.payload))
+                                }
+                                FrameType::StreamClose => Some(BrokerStreamEvent::Close),
+                                FrameType::StreamError => {
+                                    let msg = frame.decode::<String>().unwrap_or_else(|_| {
+                                        String::from_utf8_lossy(&frame.payload).into_owned()
+                                    });
+                                    Some(BrokerStreamEvent::Error(msg))
+                                }
+                                _ => None,
+                            };
+                            if let Some(e) = ev {
+                                let _ = tx.send((frame.channel_id, e));
+                            }
+                        }
+                    }
+                    FrameType::Hello
+                    | FrameType::Pong
+                    | FrameType::Ping
+                    | FrameType::ControlRequest => {}
+                }
+            }
+            let mut map = pending_reader.lock().await;
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err(ra_proto::WireError::new(
+                    ra_proto::WireErrorCode::Internal,
+                    "connection to remote daemon closed",
+                )));
+            }
+        });
+
+        Ok(Self {
+            out_tx,
+            pending,
+            events_rx: Mutex::new(events_rx),
+            broker_tx_slot,
+            next_id: AtomicU64::new(1),
+            next_odd_channel: AtomicU32::new(1),
+            _io_tasks: vec![write_handle, read_handle],
+        })
+    }
+
+    /// Return a clone of the outbound mux frame sender (used by `LocalHttpBroker`).
+    #[must_use]
+    pub fn mux_sender(&self) -> mpsc::UnboundedSender<MuxFrame> {
+        self.out_tx.clone()
+    }
+
+    /// Install a receiver channel for incoming `BrokerHttp` mux streams (even `channel_id`s).
+    pub async fn install_broker_handler(
+        &self,
+    ) -> mpsc::UnboundedReceiver<(u32, BrokerStreamEvent)> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.broker_tx_slot.lock().await = Some(tx);
+        rx
+    }
+
+    /// Execute a request-response RPC against `remote-agentsd`.
+    pub async fn request(&self, req: DaemonRequest) -> anyhow::Result<DaemonResponse> {
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(request_id, tx);
+
+        let envelope = RpcEnvelope {
+            request_id,
+            request: req,
+        };
+        let frame = MuxFrame::encode(0, FrameType::ControlRequest, &envelope)?;
+        self.out_tx
+            .send(frame)
+            .context("daemon mux writer closed")?;
+
+        let reply = rx
+            .await
+            .context("daemon closed connection before replying")?;
+        reply.map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Receive the next live `SequencedEvent` pushed by an attached session.
+    pub async fn next_event(&self) -> Option<SequencedEvent> {
+        self.events_rx.lock().await.recv().await
+    }
+
+    /// Stream a local file/image (`<= 10 MiB`) over an odd `MuxFrame` upload channel and commit it.
+    pub async fn stage_attachment(
+        &self,
+        session_id: Uuid,
+        local_path: &Path,
+    ) -> anyhow::Result<(AttachmentRef, String, u64)> {
+        let meta = tokio::fs::metadata(local_path)
+            .await
+            .with_context(|| format!("failed reading attachment {}", local_path.display()))?;
+        if !meta.is_file() {
+            anyhow::bail!(
+                "attachment `{}` is not a regular file",
+                local_path.display()
+            );
+        }
+        let size_bytes = meta.len();
+        if size_bytes as usize > MAX_ATTACHMENT_BYTES {
+            anyhow::bail!(
+                "attachment `{}` exceeds 10 MiB limit ({size_bytes} bytes)",
+                local_path.display()
+            );
+        }
+
+        let filename = local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("attachment path has invalid UTF-8 filename")?
+            .to_string();
+        let mime_type = guess_mime_type(local_path);
+        let attachment_id = Uuid::new_v4();
+        let ch = self.next_odd_channel.fetch_add(2, Ordering::Relaxed);
+
+        let open = MuxFrame::encode(
+            ch,
+            FrameType::StreamOpen,
+            &StreamOpenMeta::AttachmentUpload {
+                session_id,
+                attachment_id,
+                filename: filename.clone(),
+                mime_type: mime_type.clone(),
+                size_bytes,
+            },
+        )?;
+        self.out_tx.send(open).context("mux writer closed")?;
+
+        let mut file = tokio::fs::File::open(local_path).await?;
+        let mut buf = vec![0u8; MAX_STREAM_CHUNK_BYTES];
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            let df = MuxFrame::raw(ch, FrameType::StreamData, buf[..n].to_vec())?;
+            self.out_tx.send(df).context("mux writer closed")?;
+        }
+
+        let close = MuxFrame::raw(ch, FrameType::StreamClose, Vec::new())?;
+        self.out_tx.send(close).context("mux writer closed")?;
+
+        let DaemonResponse::AttachmentStaged {
+            remote_path,
+            sha256,
+            size_bytes: staged_bytes,
+        } = self
+            .request(DaemonRequest::AttachmentCommit {
+                session_id,
+                attachment_id,
+            })
+            .await?
+        else {
+            anyhow::bail!("unexpected AttachmentCommit response");
+        };
+
+        Ok((
+            AttachmentRef {
+                remote_path,
+                mime_type,
+                filename,
+            },
+            sha256,
+            staged_bytes,
+        ))
+    }
+}
+
+#[must_use]
+pub fn guess_mime_type(path: &Path) -> String {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png".into(),
+        Some("jpg" | "jpeg") => "image/jpeg".into(),
+        Some("gif") => "image/gif".into(),
+        Some("webp") => "image/webp".into(),
+        Some("svg") => "image/svg+xml".into(),
+        Some("json") => "application/json".into(),
+        Some("toml") => "application/toml".into(),
+        Some("md") => "text/markdown".into(),
+        Some("rs" | "py" | "ts" | "js" | "txt" | "sh" | "yml" | "yaml") => "text/plain".into(),
+        _ => "application/octet-stream".into(),
+    }
+}

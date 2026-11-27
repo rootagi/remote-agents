@@ -1,0 +1,16 @@
+/target/
+**/*.rs.bk
+.DS_Store
+*.db
+*.db-shm
+*.db-wal
+*.jsonl
+*.profraw
+*.profdata
+.env
+.env.*
+fuzz/corpus/
+fuzz/artifacts/
+tests/e2e/.tmp/
+**/*.pending-snap
+**/*.proptest-regressions

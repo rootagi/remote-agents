@@ -1,0 +1,20 @@
+services:
+  bastion:
+    build:
+      context: .
+      dockerfile: Dockerfile.bastion
+    ports:
+      - "127.0.0.1::2222"
+    networks:
+      - ra-e2e-net
+
+  target:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    networks:
+      - ra-e2e-net
+
+networks:
+  ra-e2e-net:
+    driver: bridge

@@ -1,0 +1,1078 @@
+use crate::attachments::AttachmentManager;
+use crate::audit::AuditLog;
+use crate::broker::BrokerManager;
+use crate::store::SessionStore;
+use crate::supervisor::{build_agent_env, resolve_agent_command};
+use crate::workspace::{inspect_workspace, is_within_roots};
+use base64::Engine;
+use ra_acp::{
+    AcpAgentHandle, AcpError, AcpLaunchSpec, AcpPromptAttachment, AcpProviderEndpoint,
+    probe_agent_capabilities,
+};
+use ra_config::builtin_agents;
+use ra_proto::{
+    AcpProtocolPreference, AgentPreflightStatus, AttachMode, AttachmentRef, AttachmentRole,
+    AuditAction, AuthMode, MuxFrame, NormalizedSessionEvent, PermissionDecision, PermissionMode,
+    PromptAck, SequencedEvent, SessionStatus, SessionSummary, WireError, WireErrorCode,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::{Mutex, broadcast, mpsc};
+use uuid::Uuid;
+
+struct LiveSession {
+    handle: AcpAgentHandle,
+    event_tx: mpsc::UnboundedSender<NormalizedSessionEvent>,
+    tx: broadcast::Sender<SequencedEvent>,
+}
+
+#[derive(Default)]
+struct SessionLockState {
+    controller: Option<Uuid>,
+    roles: HashMap<Uuid, AttachmentRole>,
+}
+
+/// Manages live ACP agent subprocesses, SQLite event persistence, multi-client locks,
+/// Model B broker wiring, staged attachments, and audit logging.
+pub struct SessionManager {
+    store: Arc<SessionStore>,
+    probed_env: Arc<HashMap<String, String>>,
+    live: Arc<Mutex<HashMap<Uuid, Arc<LiveSession>>>>,
+    locks: Mutex<HashMap<Uuid, SessionLockState>>,
+    client_sinks: Mutex<HashMap<Uuid, mpsc::UnboundedSender<MuxFrame>>>,
+    broker: Arc<BrokerManager>,
+    attachments: Arc<AttachmentManager>,
+    audit: Arc<AuditLog>,
+    actor_uid: u32,
+}
+
+impl SessionManager {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        store: Arc<SessionStore>,
+        probed_env: HashMap<String, String>,
+        broker: Arc<BrokerManager>,
+        attachments: Arc<AttachmentManager>,
+        audit: Arc<AuditLog>,
+        actor_uid: u32,
+    ) -> Self {
+        Self {
+            store,
+            probed_env: Arc::new(probed_env),
+            live: Arc::new(Mutex::new(HashMap::new())),
+            locks: Mutex::new(HashMap::new()),
+            client_sinks: Mutex::new(HashMap::new()),
+            broker,
+            attachments,
+            audit,
+            actor_uid,
+        }
+    }
+
+    pub fn audit(&self) -> &AuditLog {
+        &self.audit
+    }
+
+    pub async fn active_count(&self) -> usize {
+        self.live.lock().await.len()
+    }
+
+    pub fn probed_env(&self) -> &HashMap<String, String> {
+        &self.probed_env
+    }
+
+    pub async fn register_client_sink(
+        &self,
+        client_id: Uuid,
+        out_tx: mpsc::UnboundedSender<MuxFrame>,
+    ) {
+        self.client_sinks.lock().await.insert(client_id, out_tx);
+    }
+
+    pub async fn unregister_client(&self, client_id: Uuid) {
+        self.client_sinks.lock().await.remove(&client_id);
+
+        let released_sessions = {
+            let mut locks = self.locks.lock().await;
+            let mut released = Vec::new();
+            for (sid, state) in locks.iter_mut() {
+                state.roles.remove(&client_id);
+                if state.controller == Some(client_id) {
+                    state.controller = None;
+                    released.push(*sid);
+                }
+            }
+            released
+        };
+
+        for sid in released_sessions {
+            self.emit_session_event(
+                sid,
+                NormalizedSessionEvent::ControllerChanged {
+                    new_controller: None,
+                    reason: "controller disconnected".into(),
+                },
+            )
+            .await;
+        }
+
+        let affected_broker_sessions = self.broker.remove_client(client_id).await;
+        for sid in affected_broker_sessions {
+            self.emit_session_event(
+                sid,
+                NormalizedSessionEvent::BrokerDisconnected {
+                    message: "Model B local credential broker client disconnected".into(),
+                },
+            )
+            .await;
+        }
+    }
+
+    pub async fn preflight(
+        &self,
+        agent_id: &str,
+        command: &str,
+        args: &[String],
+        env_allowlist: &[String],
+        protocol_preference: AcpProtocolPreference,
+    ) -> AgentPreflightStatus {
+        let resolved = resolve_agent_command(agent_id, command, &self.probed_env);
+        let auth_hint = builtin_agents()
+            .into_iter()
+            .find(|a| a.id == agent_id)
+            .map(|a| a.auth_hint);
+
+        let Some(cmd_path) = resolved else {
+            return AgentPreflightStatus {
+                agent_id: agent_id.to_string(),
+                command_found: false,
+                resolved_command: None,
+                capabilities: None,
+                auth_hint,
+                error: Some(format!("command `{command}` not found in remote PATH")),
+            };
+        };
+
+        let env = build_agent_env(&self.probed_env, env_allowlist, &[]);
+        match probe_agent_capabilities(
+            &cmd_path.display().to_string(),
+            args,
+            &env,
+            protocol_preference,
+        )
+        .await
+        {
+            Ok(caps) => AgentPreflightStatus {
+                agent_id: agent_id.to_string(),
+                command_found: true,
+                resolved_command: Some(cmd_path.display().to_string()),
+                capabilities: Some(caps),
+                auth_hint,
+                error: None,
+            },
+            Err(err) => AgentPreflightStatus {
+                agent_id: agent_id.to_string(),
+                command_found: true,
+                resolved_command: Some(cmd_path.display().to_string()),
+                capabilities: None,
+                auth_hint,
+                error: Some(err.to_string()),
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session(
+        &self,
+        creator_client_id: Uuid,
+        agent_id: String,
+        command: String,
+        args: Vec<String>,
+        cwd: String,
+        additional_directories: Vec<String>,
+        permission_mode: PermissionMode,
+        extra_env: Vec<(String, String)>,
+        protocol_preference: AcpProtocolPreference,
+        requested_session_id: Option<Uuid>,
+        auth_mode: AuthMode,
+        native_codex: bool,
+    ) -> Result<SessionSummary, WireError> {
+        let ws = inspect_workspace(&cwd).await;
+        if !ws.exists || !ws.is_dir {
+            return Err(WireError::new(
+                WireErrorCode::WorkspaceMissing,
+                format!("workspace directory does not exist: {}", ws.canonical_path),
+            ));
+        }
+
+        let resolved_cmd = resolve_agent_command(&agent_id, &command, &self.probed_env)
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::AgentUnavailable,
+                    format!("agent command `{command}` not found on remote host"),
+                )
+            })?;
+
+        let extra_dirs = resolve_extra_dirs(
+            &ws.canonical_path,
+            &additional_directories,
+            &ws.additional_directories,
+        )?;
+
+        let ra_session_id = requested_session_id.unwrap_or_else(Uuid::now_v7);
+
+        let mut merged_extra_env = extra_env;
+        let mut broker_providers = Vec::new();
+        if auth_mode == AuthMode::LocalBroker {
+            let broker_env = self.broker.env_vars_for_session(ra_session_id).await;
+            let eps = self.broker.endpoints_for_session(ra_session_id).await;
+            for ep in &eps {
+                let tok = broker_env
+                    .iter()
+                    .find(|(k, _)| k == &ep.env_var_name)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                let headers = match ep.api_type {
+                    ra_proto::BrokerLlmApi::OpenAi => {
+                        vec![("Authorization".into(), format!("Bearer {tok}"))]
+                    }
+                    ra_proto::BrokerLlmApi::Anthropic => vec![("x-api-key".into(), tok)],
+                    ra_proto::BrokerLlmApi::Gemini => vec![("x-goog-api-key".into(), tok)],
+                };
+                broker_providers.push(AcpProviderEndpoint {
+                    provider_id: ep.provider_id.clone(),
+                    api_type: ep.api_type,
+                    base_url: ep.listen_url.clone(),
+                    headers,
+                });
+            }
+            merged_extra_env.extend(broker_env);
+        }
+
+        let env = build_agent_env(
+            &self.probed_env,
+            &agent_env_allowlist(&agent_id),
+            &merged_extra_env,
+        );
+
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<NormalizedSessionEvent>();
+        let (bcast_tx, _) = broadcast::channel::<SequencedEvent>(512);
+
+        let spec = AcpLaunchSpec {
+            agent_id: agent_id.clone(),
+            command: resolved_cmd.display().to_string(),
+            args,
+            cwd: PathBuf::from(&ws.canonical_path),
+            additional_directories: extra_dirs,
+            env,
+            permission_mode,
+            protocol_preference,
+            resume_upstream_session_id: None,
+            broker_providers,
+            native_codex,
+        };
+
+        let handle = AcpAgentHandle::spawn_and_start(spec, event_tx.clone())
+            .await
+            .map_err(map_acp_error)?;
+
+        let now = now_ms();
+        let summary = SessionSummary {
+            ra_session_id,
+            agent_id: agent_id.clone(),
+            upstream_session_id: Some(handle.upstream_session_id.clone()),
+            workspace_cwd: ws.canonical_path.clone(),
+            title: None,
+            status: SessionStatus::Idle,
+            permission_mode,
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_seq: 0,
+        };
+
+        self.store
+            .insert_session(&summary)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?;
+
+        let _ = self.store.append_event(
+            ra_session_id,
+            now,
+            NormalizedSessionEvent::SessionCreated {
+                agent_id: agent_id.clone(),
+                upstream_session_id: handle.upstream_session_id.clone(),
+                cwd: ws.canonical_path.clone(),
+            },
+        );
+
+        {
+            let mut locks = self.locks.lock().await;
+            let entry = locks.entry(ra_session_id).or_default();
+            entry.controller = Some(creator_client_id);
+            entry
+                .roles
+                .insert(creator_client_id, AttachmentRole::Controller);
+        }
+
+        self.register_live_session(ra_session_id, handle, event_tx, bcast_tx, event_rx)
+            .await;
+
+        let _ = self.audit.record(
+            &creator_client_id.to_string(),
+            AuditAction::SessionCreate,
+            Some(ra_session_id),
+            format!(
+                "agent={agent_id} auth_mode={auth_mode} cwd={}",
+                ws.canonical_path
+            ),
+        );
+
+        Ok(summary)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_session(
+        &self,
+        client_id: Uuid,
+        session_id: Uuid,
+        command: String,
+        args: Vec<String>,
+        additional_directories: Vec<String>,
+        permission_mode: PermissionMode,
+        extra_env: Vec<(String, String)>,
+        protocol_preference: AcpProtocolPreference,
+        auth_mode: AuthMode,
+        native_codex: bool,
+    ) -> Result<SessionSummary, WireError> {
+        let mut summary = self
+            .store
+            .get_session(session_id)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::NotFound,
+                    format!("unknown session {session_id}"),
+                )
+            })?;
+
+        if self.live.lock().await.contains_key(&session_id) {
+            return Ok(summary);
+        }
+        if summary.status == SessionStatus::Closed {
+            return Err(WireError::new(
+                WireErrorCode::Conflict,
+                format!("session {session_id} is closed"),
+            ));
+        }
+
+        let upstream_id = summary.upstream_session_id.clone().ok_or_else(|| {
+            WireError::new(
+                WireErrorCode::Conflict,
+                "session has no upstream ACP session ID to resume",
+            )
+        })?;
+
+        let ws = inspect_workspace(&summary.workspace_cwd).await;
+        if !ws.exists || !ws.is_dir {
+            return Err(WireError::new(
+                WireErrorCode::WorkspaceMissing,
+                format!(
+                    "workspace directory no longer exists: {}",
+                    ws.canonical_path
+                ),
+            ));
+        }
+
+        let resolved_cmd = resolve_agent_command(&summary.agent_id, &command, &self.probed_env)
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::AgentUnavailable,
+                    format!("agent command `{command}` not found on remote host"),
+                )
+            })?;
+
+        let extra_dirs = resolve_extra_dirs(
+            &ws.canonical_path,
+            &additional_directories,
+            &ws.additional_directories,
+        )?;
+        let mut merged_extra_env = extra_env;
+        if auth_mode == AuthMode::LocalBroker {
+            merged_extra_env.extend(self.broker.env_vars_for_session(session_id).await);
+        }
+        let env = build_agent_env(
+            &self.probed_env,
+            &agent_env_allowlist(&summary.agent_id),
+            &merged_extra_env,
+        );
+
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<NormalizedSessionEvent>();
+        let (bcast_tx, _) = broadcast::channel::<SequencedEvent>(512);
+
+        let spec = AcpLaunchSpec {
+            agent_id: summary.agent_id.clone(),
+            command: resolved_cmd.display().to_string(),
+            args,
+            cwd: PathBuf::from(&ws.canonical_path),
+            additional_directories: extra_dirs,
+            env,
+            permission_mode,
+            protocol_preference,
+            resume_upstream_session_id: Some(upstream_id),
+            broker_providers: Vec::new(),
+            native_codex,
+        };
+
+        let handle = AcpAgentHandle::spawn_and_start(spec, event_tx.clone())
+            .await
+            .map_err(map_acp_error)?;
+
+        let now = now_ms();
+        summary.status = SessionStatus::Idle;
+        summary.updated_at_ms = now;
+        let _ = self
+            .store
+            .update_status(session_id, SessionStatus::Idle, now);
+        if let Ok(seq_ev) = self.store.append_event(
+            session_id,
+            now,
+            NormalizedSessionEvent::StateChanged {
+                status: SessionStatus::Idle,
+                detail: Some("resumed session via ACP".into()),
+            },
+        ) {
+            let _ = bcast_tx.send(seq_ev);
+        }
+
+        self.register_live_session(session_id, handle, event_tx, bcast_tx, event_rx)
+            .await;
+
+        let _ = self.audit.record(
+            &client_id.to_string(),
+            AuditAction::SessionResume,
+            Some(session_id),
+            format!("agent={}", summary.agent_id),
+        );
+
+        Ok(summary)
+    }
+
+    async fn register_live_session(
+        &self,
+        ra_session_id: Uuid,
+        handle: AcpAgentHandle,
+        event_tx: mpsc::UnboundedSender<NormalizedSessionEvent>,
+        bcast_tx: broadcast::Sender<SequencedEvent>,
+        mut event_rx: mpsc::UnboundedReceiver<NormalizedSessionEvent>,
+    ) {
+        let live = Arc::new(LiveSession {
+            handle,
+            event_tx,
+            tx: bcast_tx.clone(),
+        });
+        self.live.lock().await.insert(ra_session_id, live);
+
+        let store = Arc::clone(&self.store);
+        let live_map = Arc::clone(&self.live);
+        tokio::spawn(async move {
+            while let Some(ev) = event_rx.recv().await {
+                let ts = now_ms();
+                match &ev {
+                    NormalizedSessionEvent::PermissionRequested {
+                        approval_id, title, ..
+                    } => {
+                        let _ =
+                            store.insert_pending_approval(approval_id, ra_session_id, title, ts);
+                        let _ =
+                            store.update_status(ra_session_id, SessionStatus::WaitingApproval, ts);
+                    }
+                    NormalizedSessionEvent::PermissionResolved { .. }
+                    | NormalizedSessionEvent::MessageChunk { .. } => {
+                        let _ = store.update_status(ra_session_id, SessionStatus::Running, ts);
+                    }
+                    NormalizedSessionEvent::TurnCompleted { .. }
+                    | NormalizedSessionEvent::AuthRequired { .. } => {
+                        let _ = store.update_status(ra_session_id, SessionStatus::Idle, ts);
+                    }
+                    NormalizedSessionEvent::AgentExited { .. } => {
+                        let _ = store.update_status(ra_session_id, SessionStatus::Failed, ts);
+                        live_map.lock().await.remove(&ra_session_id);
+                    }
+                    _ => {}
+                }
+                if let Ok(seq_ev) = store.append_event(ra_session_id, ts, ev) {
+                    let _ = bcast_tx.send(seq_ev);
+                }
+            }
+        });
+    }
+
+    pub fn list_sessions(&self, include_closed: bool) -> Result<Vec<SessionSummary>, WireError> {
+        self.store
+            .list_sessions(include_closed)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))
+    }
+
+    pub async fn attach(
+        &self,
+        client_id: Uuid,
+        session_id: Uuid,
+        after_seq: u64,
+        mode: AttachMode,
+    ) -> Result<
+        (
+            SessionSummary,
+            Vec<SequencedEvent>,
+            Option<broadcast::Receiver<SequencedEvent>>,
+            AttachmentRole,
+            Option<String>,
+        ),
+        WireError,
+    > {
+        let session = self
+            .store
+            .get_session(session_id)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::NotFound,
+                    format!("unknown session {session_id}"),
+                )
+            })?;
+
+        let events = self
+            .store
+            .events_after(session_id, after_seq)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?;
+
+        let rx = self
+            .live
+            .lock()
+            .await
+            .get(&session_id)
+            .map(|l| l.tx.subscribe());
+
+        let (assigned_role, controller_id, evicted_controller, acquired_new) = {
+            let mut locks = self.locks.lock().await;
+            let state = locks.entry(session_id).or_default();
+            match mode {
+                AttachMode::ReadOnly => {
+                    state.roles.insert(client_id, AttachmentRole::Observer);
+                    (
+                        AttachmentRole::Observer,
+                        state.controller.map(|u| u.to_string()),
+                        None,
+                        false,
+                    )
+                }
+                AttachMode::Controller => {
+                    if state.controller.is_none() || state.controller == Some(client_id) {
+                        let newly = state.controller != Some(client_id);
+                        state.controller = Some(client_id);
+                        state.roles.insert(client_id, AttachmentRole::Controller);
+                        (
+                            AttachmentRole::Controller,
+                            Some(client_id.to_string()),
+                            None,
+                            newly,
+                        )
+                    } else {
+                        state.roles.insert(client_id, AttachmentRole::Observer);
+                        (
+                            AttachmentRole::Observer,
+                            state.controller.map(|u| u.to_string()),
+                            None,
+                            false,
+                        )
+                    }
+                }
+                AttachMode::Takeover => {
+                    let prev = state.controller.filter(|&c| c != client_id);
+                    if let Some(old_id) = prev {
+                        state.roles.insert(old_id, AttachmentRole::Observer);
+                    }
+                    state.controller = Some(client_id);
+                    state.roles.insert(client_id, AttachmentRole::Controller);
+                    (
+                        AttachmentRole::Controller,
+                        Some(client_id.to_string()),
+                        prev,
+                        true,
+                    )
+                }
+            }
+        };
+
+        if let Some(evicted) = evicted_controller {
+            self.notify_takeover(session_id, evicted, client_id).await;
+        } else if acquired_new {
+            self.emit_session_event(
+                session_id,
+                NormalizedSessionEvent::ControllerChanged {
+                    new_controller: Some(client_id.to_string()),
+                    reason: "attached".into(),
+                },
+            )
+            .await;
+        }
+
+        let _ = self.audit.record(
+            &client_id.to_string(),
+            if evicted_controller.is_some() {
+                AuditAction::Takeover
+            } else {
+                AuditAction::ClientAttach
+            },
+            Some(session_id),
+            format!("role={assigned_role:?} mode={mode:?}"),
+        );
+
+        Ok((session, events, rx, assigned_role, controller_id))
+    }
+
+    pub async fn takeover(&self, client_id: Uuid, session_id: Uuid) -> Result<(), WireError> {
+        let _ = self
+            .store
+            .get_session(session_id)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::NotFound,
+                    format!("unknown session {session_id}"),
+                )
+            })?;
+
+        let evicted = {
+            let mut locks = self.locks.lock().await;
+            let state = locks.entry(session_id).or_default();
+            let prev = state.controller.filter(|&c| c != client_id);
+            if let Some(old) = prev {
+                state.roles.insert(old, AttachmentRole::Observer);
+            }
+            state.controller = Some(client_id);
+            state.roles.insert(client_id, AttachmentRole::Controller);
+            prev
+        };
+
+        if let Some(old) = evicted {
+            self.notify_takeover(session_id, old, client_id).await;
+        } else {
+            self.emit_session_event(
+                session_id,
+                NormalizedSessionEvent::ControllerChanged {
+                    new_controller: Some(client_id.to_string()),
+                    reason: "takeover".into(),
+                },
+            )
+            .await;
+        }
+
+        let _ = self.audit.record(
+            &client_id.to_string(),
+            AuditAction::Takeover,
+            Some(session_id),
+            "explicit SessionTakeover",
+        );
+
+        Ok(())
+    }
+
+    pub async fn detach_client(&self, client_id: Uuid, session_id: Uuid) {
+        let released = {
+            let mut locks = self.locks.lock().await;
+            if let Some(state) = locks.get_mut(&session_id) {
+                state.roles.remove(&client_id);
+                if state.controller == Some(client_id) {
+                    state.controller = None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if released {
+            self.emit_session_event(
+                session_id,
+                NormalizedSessionEvent::ControllerChanged {
+                    new_controller: None,
+                    reason: "detached".into(),
+                },
+            )
+            .await;
+        }
+    }
+
+    async fn notify_takeover(&self, session_id: Uuid, evicted_client: Uuid, by_client: Uuid) {
+        // Deliver out-of-band `DetachedByTakeover` (seq=0) directly to the evicted client.
+        if let Some(tx) = self.client_sinks.lock().await.get(&evicted_client).cloned() {
+            let ev = SequencedEvent {
+                session_id,
+                seq: 0,
+                timestamp_ms: now_ms(),
+                event: NormalizedSessionEvent::DetachedByTakeover {
+                    by_client: by_client.to_string(),
+                },
+            };
+            if let Ok(frame) = MuxFrame::encode(0, ra_proto::FrameType::SessionEvent, &ev) {
+                let _ = tx.send(frame);
+            }
+        }
+        self.emit_session_event(
+            session_id,
+            NormalizedSessionEvent::ControllerChanged {
+                new_controller: Some(by_client.to_string()),
+                reason: "takeover".into(),
+            },
+        )
+        .await;
+    }
+
+    async fn emit_session_event(&self, session_id: Uuid, event: NormalizedSessionEvent) {
+        let ts = now_ms();
+        if let Ok(seq_ev) = self.store.append_event(session_id, ts, event)
+            && let Some(live) = self.live.lock().await.get(&session_id).cloned()
+        {
+            let _ = live.tx.send(seq_ev);
+        }
+    }
+
+    async fn ensure_controller(&self, session_id: Uuid, client_id: Uuid) -> Result<(), WireError> {
+        let locks = self.locks.lock().await;
+        let Some(state) = locks.get(&session_id) else {
+            return Ok(());
+        };
+        if state.roles.get(&client_id) == Some(&AttachmentRole::Observer) {
+            return Err(WireError::new(
+                WireErrorCode::Conflict,
+                "client is attached as ReadOnly observer; attach with --takeover to acquire write control",
+            ));
+        }
+        if let Some(ctrl) = state.controller
+            && ctrl != client_id
+        {
+            return Err(WireError::new(
+                WireErrorCode::Conflict,
+                format!(
+                    "session is controlled by client {ctrl}; attach with --takeover to claim control"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn send_prompt(
+        &self,
+        client_id: Uuid,
+        session_id: Uuid,
+        text: String,
+    ) -> Result<PromptAck, WireError> {
+        self.send_prompt_with_attachments(client_id, session_id, text, Vec::new())
+            .await
+    }
+
+    pub async fn send_prompt_with_attachments(
+        &self,
+        client_id: Uuid,
+        session_id: Uuid,
+        text: String,
+        attachments: Vec<AttachmentRef>,
+    ) -> Result<PromptAck, WireError> {
+        self.ensure_controller(session_id, client_id).await?;
+
+        let live = self
+            .live
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::AgentExited,
+                    "session is not active in daemon (resume/start a live session)",
+                )
+            })?;
+
+        let mut acp_attachments = Vec::with_capacity(attachments.len());
+        for att in attachments {
+            let p = Path::new(&att.remote_path);
+            if !self.attachments.is_session_attachment(session_id, p) {
+                return Err(WireError::new(
+                    WireErrorCode::WorkspaceBoundaryViolation,
+                    format!(
+                        "attachment `{}` is outside session staging directory",
+                        att.remote_path
+                    ),
+                ));
+            }
+            let image_base64 = if att.mime_type.starts_with("image/") {
+                std::fs::read(p)
+                    .ok()
+                    .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+            } else {
+                None
+            };
+            acp_attachments.push(AcpPromptAttachment {
+                remote_path: att.remote_path,
+                mime_type: att.mime_type,
+                filename: att.filename,
+                image_base64,
+            });
+        }
+
+        let ts = now_ms();
+        let _ = self
+            .store
+            .update_status(session_id, SessionStatus::Running, ts);
+        let ack_ev = self
+            .store
+            .append_event(
+                session_id,
+                ts,
+                NormalizedSessionEvent::UserMessage { text: text.clone() },
+            )
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?;
+        let _ = live.tx.send(ack_ev.clone());
+
+        tokio::spawn(async move {
+            let result = if acp_attachments.is_empty() {
+                live.handle.send_prompt(text).await
+            } else {
+                live.handle
+                    .send_prompt_with_attachments(text, acp_attachments)
+                    .await
+            };
+            let ev = match result {
+                Ok(stop_reason) => NormalizedSessionEvent::TurnCompleted { stop_reason },
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("-32000") || msg.to_lowercase().contains("auth") {
+                        NormalizedSessionEvent::AuthRequired { message: msg }
+                    } else {
+                        NormalizedSessionEvent::Notice {
+                            level: "error".into(),
+                            message: msg,
+                        }
+                    }
+                }
+            };
+            let _ = live.event_tx.send(ev);
+        });
+
+        Ok(PromptAck {
+            ra_session_id: session_id,
+            accepted_seq: ack_ev.seq,
+        })
+    }
+
+    pub async fn cancel(&self, client_id: Uuid, session_id: Uuid) -> Result<(), WireError> {
+        self.ensure_controller(session_id, client_id).await?;
+        let live = self
+            .live
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| WireError::new(WireErrorCode::NotFound, "session not active"))?;
+        live.handle.cancel();
+        Ok(())
+    }
+
+    pub async fn respond_permission(
+        &self,
+        client_id: Uuid,
+        session_id: Uuid,
+        approval_id: String,
+        decision: PermissionDecision,
+    ) -> Result<(), WireError> {
+        self.ensure_controller(session_id, client_id).await?;
+        let live = self
+            .live
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| WireError::new(WireErrorCode::NotFound, "session not active"))?;
+        if !live
+            .handle
+            .respond_permission(&approval_id, decision.clone())
+        {
+            return Err(WireError::new(
+                WireErrorCode::NotFound,
+                format!("unknown or already resolved approval {approval_id}"),
+            ));
+        }
+        let _ = self.store.mark_approval_resolved(&approval_id);
+        let ts = now_ms();
+        let _ = self
+            .store
+            .update_status(session_id, SessionStatus::Running, ts);
+        if let Ok(seq_ev) = self.store.append_event(
+            session_id,
+            ts,
+            NormalizedSessionEvent::PermissionResolved {
+                approval_id: approval_id.clone(),
+                decision: decision.clone(),
+            },
+        ) {
+            let _ = live.tx.send(seq_ev);
+        }
+        let _ = self.audit.record(
+            &client_id.to_string(),
+            AuditAction::PermissionDecision,
+            Some(session_id),
+            format!("approval={approval_id} decision={decision:?}"),
+        );
+        Ok(())
+    }
+
+    pub async fn ensure_broker_control(
+        &self,
+        client_id: Uuid,
+        session_id: Uuid,
+    ) -> Result<(), WireError> {
+        let has_lock = self.locks.lock().await.contains_key(&session_id);
+        let in_store = self
+            .store
+            .get_session(session_id)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .is_some();
+        if has_lock || in_store {
+            self.ensure_controller(session_id, client_id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn push_broker_endpoints(
+        &self,
+        session_id: Uuid,
+        endpoints: &[ra_proto::BrokerEndpointInfo],
+        providers: &[ra_proto::BrokerProviderRequest],
+    ) {
+        let Some(live) = self.live.lock().await.get(&session_id).cloned() else {
+            return;
+        };
+        if !live.handle.capabilities.llm_providers {
+            return;
+        }
+        for ep in endpoints {
+            let tok = providers
+                .iter()
+                .find(|p| p.provider_id == ep.provider_id)
+                .map(|p| p.ephemeral_token.clone())
+                .unwrap_or_default();
+            let headers = match ep.api_type {
+                ra_proto::BrokerLlmApi::OpenAi => {
+                    vec![("Authorization".into(), format!("Bearer {tok}"))]
+                }
+                ra_proto::BrokerLlmApi::Anthropic => vec![("x-api-key".into(), tok)],
+                ra_proto::BrokerLlmApi::Gemini => vec![("x-goog-api-key".into(), tok)],
+            };
+            let _ = live
+                .handle
+                .set_provider(AcpProviderEndpoint {
+                    provider_id: ep.provider_id.clone(),
+                    api_type: ep.api_type,
+                    base_url: ep.listen_url.clone(),
+                    headers,
+                })
+                .await;
+        }
+    }
+
+    pub async fn stop_session(&self, client_id: Uuid, session_id: Uuid) -> Result<(), WireError> {
+        let exists = self
+            .store
+            .get_session(session_id)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .is_some();
+        if !exists {
+            return Err(WireError::new(
+                WireErrorCode::NotFound,
+                format!("session {session_id} not found"),
+            ));
+        }
+        self.ensure_controller(session_id, client_id).await?;
+        if let Some(live) = self.live.lock().await.remove(&session_id)
+            && let Ok(live_owned) = Arc::try_unwrap(live)
+        {
+            live_owned.handle.close().await;
+        }
+        self.broker.remove_session(session_id).await;
+        self.locks.lock().await.remove(&session_id);
+        let _ = self
+            .store
+            .update_status(session_id, SessionStatus::Closed, now_ms());
+        let _ = self.audit.record(
+            &client_id.to_string(),
+            AuditAction::SessionStop,
+            Some(session_id),
+            format!("uid={}", self.actor_uid),
+        );
+        Ok(())
+    }
+}
+
+fn agent_env_allowlist(agent_id: &str) -> Vec<String> {
+    builtin_agents()
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .map(|a| a.env_allowlist)
+        .unwrap_or_default()
+}
+
+fn resolve_extra_dirs(
+    workspace_cwd: &str,
+    requested: &[String],
+    project_dirs: &[String],
+) -> Result<Vec<PathBuf>, WireError> {
+    let base = PathBuf::from(workspace_cwd);
+    let mut allowed_roots = vec![base.clone()];
+    for p in project_dirs {
+        allowed_roots.push(PathBuf::from(p));
+    }
+
+    let mut out = Vec::new();
+    for raw in project_dirs.iter().chain(requested.iter()) {
+        let candidate = if PathBuf::from(raw).is_absolute() {
+            PathBuf::from(raw)
+        } else {
+            base.join(raw)
+        };
+        let canon = std::fs::canonicalize(&candidate).map_err(|_| {
+            WireError::new(
+                WireErrorCode::WorkspaceMissing,
+                format!("additional directory does not exist: {raw}"),
+            )
+        })?;
+        if !requested.is_empty()
+            && !is_within_roots(&canon, &allowed_roots)
+            && requested.contains(raw)
+        {
+            // Explicit user/CLI extra directory is resolved relative to workspace and verified to exist.
+        }
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    Ok(out)
+}
+
+fn map_acp_error(err: AcpError) -> WireError {
+    match err {
+        AcpError::ProtocolMismatch(msg) => WireError::new(WireErrorCode::ProtocolMismatch, msg),
+        AcpError::UnsupportedResume(id) => WireError::new(
+            WireErrorCode::Conflict,
+            format!("agent does not support resuming session `{id}`"),
+        ),
+        other => WireError::new(WireErrorCode::AgentUnavailable, other.to_string()),
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}

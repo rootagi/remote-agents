@@ -1,0 +1,1487 @@
+use crate::broker::{LocalHttpBroker, default_broker_target_for_agent};
+use crate::cli::{
+    AgentArgs, AgentSubcommand, AuthAction, Cli, Commands, DaemonAction, HostAction, SessionAction,
+    StartArgs, WorktreeAction,
+};
+use crate::client::DaemonClient;
+use crate::doctor::run_doctor;
+use crate::secrets::{OsKeyringVault, SecretVault, run_secret_command};
+use crate::tui::{TuiAction, TuiApp, handle_key_event, render as render_tui};
+use crate::ui::{prompt_permission_decision, render_event};
+use anyhow::Context;
+use crossterm::event::{Event, EventStream};
+use futures_util::StreamExt;
+use ra_config::{
+    AppConfig, AppPaths, HostConfig, LocalContext, ResolvedRunTarget, SecretVaultError,
+    builtin_agents, resolve_agent, resolve_run_target,
+};
+use ra_proto::{
+    AcpProtocolPreference, AttachMode, AttachmentRole, AuthMode, BrokerProviderRequest,
+    DaemonRequest, DaemonResponse, NormalizedSessionEvent, PermissionMode, SessionStatus,
+    SshBackendKind, WorktreeSpec,
+};
+use ra_ssh::{
+    DaemonBootstrapper, OpenSshTransport, SshBridgeProcess, SshEndpoint, discover_hosts,
+    resolve_ssh_target, shell_join_posix,
+};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+pub async fn execute(cli: Cli) -> anyhow::Result<()> {
+    let paths = AppPaths::resolve(cli.config.as_deref());
+    let mut cfg = AppConfig::load(&paths.config_file)?;
+    let mut ctx = LocalContext::load(&paths)?;
+    let use_tui = cli.tui && !cli.no_tui && !cli.json;
+    let ssh_backend = cli
+        .ssh_backend
+        .map(SshBackendKind::from)
+        .unwrap_or(cfg.ssh.backend);
+
+    match cli.command {
+        Commands::Install { host } => {
+            cfg.save(&paths.config_file)?;
+            if !cli.json {
+                println!("Initialized config at {}", paths.config_file.display());
+            }
+            if let Some(h) = host {
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &h, cli.batch, ssh_backend).await?;
+                let status = client.request(DaemonRequest::Status).await?;
+                print_response(&status, cli.json)?;
+            }
+        }
+        Commands::Doctor { host } => {
+            let target = host.or_else(|| ctx.host.clone());
+            run_doctor(&cfg, &paths, target.as_deref(), cli.batch, cli.json).await?;
+        }
+        Commands::Agents { host } => {
+            let agents = builtin_agents();
+            let remote_client = if let Some(h) = host.as_deref() {
+                Some(connect_host_daemon(&cfg, h, cli.batch, ssh_backend).await?)
+            } else {
+                None
+            };
+
+            if cli.json {
+                if let Some((client, _bridge)) = &remote_client {
+                    let mut statuses = Vec::new();
+                    for a in agents {
+                        let resolved = resolve_agent(&a.id, &cfg.agents).unwrap_or(a);
+                        let resp = client
+                            .request(DaemonRequest::AgentPreflight {
+                                agent_id: resolved.id,
+                                command: resolved.command,
+                                args: resolved.args,
+                                env_allowlist: resolved.env_allowlist,
+                                protocol_preference: cfg.defaults.protocol_preference,
+                            })
+                            .await?;
+                        statuses.push(resp);
+                    }
+                    println!("{}", serde_json::to_string_pretty(&statuses)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&agents)?);
+                }
+            } else {
+                for a in agents {
+                    let resolved = resolve_agent(&a.id, &cfg.agents).unwrap_or(a);
+                    let remote_state = if let Some((client, _bridge)) = &remote_client {
+                        match client
+                            .request(DaemonRequest::AgentPreflight {
+                                agent_id: resolved.id.clone(),
+                                command: resolved.command.clone(),
+                                args: resolved.args.clone(),
+                                env_allowlist: resolved.env_allowlist.clone(),
+                                protocol_preference: cfg.defaults.protocol_preference,
+                            })
+                            .await?
+                        {
+                            DaemonResponse::AgentPreflight(pf) => {
+                                if pf.command_found {
+                                    format!(
+                                        "  [remote: {}]",
+                                        pf.resolved_command.as_deref().unwrap_or("ok")
+                                    )
+                                } else {
+                                    "  [remote: missing]".into()
+                                }
+                            }
+                            _ => String::new(),
+                        }
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "{:<12}  {:<17}  {} {}{remote_state}",
+                        resolved.id,
+                        resolved.integration.to_string(),
+                        resolved.command,
+                        resolved.args.join(" ")
+                    );
+                }
+            }
+        }
+        Commands::Agent(AgentArgs { name, list, action }) => {
+            if let Some(AgentSubcommand::Install {
+                name,
+                host,
+                npm,
+                url,
+                sha256,
+            }) = action
+            {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let resolved = resolve_agent(&name, &cfg.agents)
+                    .ok_or_else(|| ra_config::ConfigError::UnknownAgent(name.clone()))?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::AgentInstall {
+                        agent_id: resolved.id,
+                        command: resolved.command,
+                        npm_package: npm.or(resolved.npm_package),
+                        binary_url: url,
+                        sha256,
+                    })
+                    .await?;
+                print_response(&resp, cli.json)?;
+                return Ok(());
+            }
+
+            if list || name.is_none() {
+                let agents = builtin_agents();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&agents)?);
+                } else {
+                    for a in agents {
+                        println!("{:<12}  {}", a.id, a.display_name);
+                    }
+                }
+                return Ok(());
+            }
+
+            let agent_name = name.expect("checked is_some");
+            let resolved = resolve_agent(&agent_name, &cfg.agents)
+                .ok_or_else(|| ra_config::ConfigError::UnknownAgent(agent_name.clone()))?;
+            ctx.agent = Some(resolved.id.clone());
+            ctx.save(&paths)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&ctx)?);
+            } else {
+                println!(
+                    "Selected agent: {} ({})",
+                    resolved.id, resolved.display_name
+                );
+            }
+        }
+        Commands::Hosts => {
+            let hosts = discover_hosts(&cfg);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&hosts)?);
+            } else if hosts.is_empty() {
+                println!("No hosts found in ~/.ssh/config or config.toml.");
+            } else {
+                for h in hosts {
+                    println!(
+                        "{:<18}  dest={:<26}  source={:?}",
+                        h.alias, h.destination, h.source
+                    );
+                }
+            }
+        }
+        Commands::Host { action } => match action {
+            HostAction::Add {
+                alias,
+                destination,
+                port,
+                identity,
+                workspace,
+            } => {
+                cfg.hosts.insert(
+                    alias.clone(),
+                    HostConfig {
+                        destination,
+                        port,
+                        identity_file: identity,
+                        default_workspace: workspace,
+                    },
+                );
+                cfg.save(&paths.config_file)?;
+                println!("Saved host `{alias}` to {}", paths.config_file.display());
+            }
+            HostAction::Remove { alias } => {
+                cfg.hosts.remove(&alias);
+                cfg.save(&paths.config_file)?;
+                println!("Removed host `{alias}`");
+            }
+        },
+        Commands::Connect { host } => {
+            let (client, _bridge) =
+                connect_host_daemon(&cfg, &host, cli.batch, ssh_backend).await?;
+            let resp = client.request(DaemonRequest::Status).await?;
+            ctx.host = Some(host.clone());
+            ctx.save(&paths)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else if let DaemonResponse::Status(info) = resp {
+                println!(
+                    "Connected to `{host}` (remote-agentsd {}, host_id={}, active_sessions={})",
+                    info.daemon_version, info.host_id, info.active_sessions
+                );
+            }
+        }
+        Commands::Workspace { path, host } => {
+            let target_host =
+                host.or_else(|| ctx.host.clone())
+                    .ok_or(ra_config::ConfigError::MissingAxis {
+                        axis: "SSH host",
+                        cmd: "connect <host>",
+                    })?;
+            let (client, _bridge) =
+                connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+            let resp = client
+                .request(DaemonRequest::WorkspaceInspect { path: path.clone() })
+                .await?;
+            if let DaemonResponse::Workspace(ws) = &resp {
+                if !ws.exists || !ws.is_dir {
+                    anyhow::bail!(
+                        "remote workspace `{}` does not exist or is not a directory",
+                        ws.canonical_path
+                    );
+                }
+                ctx.workspace = Some(ws.canonical_path.clone());
+                ctx.save(&paths)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(ws)?);
+                } else {
+                    let branch = ws.git_branch.as_deref().unwrap_or("no-git");
+                    println!("Selected workspace: {} ({branch})", ws.canonical_path);
+                }
+            }
+        }
+        Commands::Start(args) => {
+            run_start_flow(
+                &cfg,
+                &mut ctx,
+                &paths,
+                args,
+                cli.batch,
+                cli.json,
+                use_tui,
+                ssh_backend,
+            )
+            .await?;
+        }
+        Commands::Run(args) => {
+            let start = StartArgs {
+                agent: Some(args.agent),
+                host: Some(args.host),
+                workspace: args.workspace,
+                additional_dirs: args.additional_dirs,
+                permission: args.permission,
+                protocol: args.protocol,
+                auth_mode: args.auth_mode,
+                worktree: args.worktree,
+                branch: args.branch,
+                attach_files: args.attach_files,
+                native_codex: args.native_codex,
+                prompt: args.prompt,
+            };
+            run_start_flow(
+                &cfg,
+                &mut ctx,
+                &paths,
+                start,
+                cli.batch,
+                cli.json,
+                use_tui,
+                ssh_backend,
+            )
+            .await?;
+        }
+        Commands::Status { host } => {
+            let target_host = host.or_else(|| ctx.host.clone());
+            if let Some(h) = target_host {
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &h, cli.batch, ssh_backend).await?;
+                let st = client.request(DaemonRequest::Status).await?;
+                print_response(&st, cli.json)?;
+            } else {
+                println!("{}", serde_json::to_string_pretty(&ctx)?);
+            }
+        }
+        Commands::Sessions { host, all } => {
+            let target_host = host
+                .or_else(|| ctx.host.clone())
+                .context("no active host; pass --host")?;
+            let (client, _bridge) =
+                connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+            let resp = client
+                .request(DaemonRequest::SessionList {
+                    include_closed: all,
+                })
+                .await?;
+            if cli.json {
+                print_response(&resp, true)?;
+            } else if let DaemonResponse::SessionList(list) = resp {
+                if list.is_empty() {
+                    println!("No sessions on `{target_host}`.");
+                } else {
+                    for s in list {
+                        println!(
+                            "{}  {:<12}  {:<15}  {}",
+                            s.ra_session_id,
+                            s.agent_id,
+                            format!("{:?}", s.status),
+                            s.workspace_cwd
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Attach {
+            session_id,
+            host,
+            prompt,
+            takeover,
+            readonly,
+            auth_mode,
+            attach_files,
+        }
+        | Commands::Resume {
+            session_id,
+            host,
+            prompt,
+            takeover,
+            readonly,
+            auth_mode,
+            attach_files,
+        } => {
+            let target_host = host
+                .or_else(|| ctx.host.clone())
+                .context("no active host; pass --host")?;
+            let sid = Uuid::parse_str(&session_id).context("invalid session UUID")?;
+            let (client, bridge) =
+                connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+            let client = Arc::new(client);
+
+            let effective_auth = auth_mode
+                .map(AuthMode::from)
+                .unwrap_or(cfg.defaults.auth_mode);
+            let attach_mode = if takeover {
+                AttachMode::Takeover
+            } else if readonly {
+                AttachMode::ReadOnly
+            } else {
+                AttachMode::Controller
+            };
+
+            let resp = client
+                .request(DaemonRequest::SessionAttach {
+                    session_id: sid,
+                    after_seq: 0,
+                    mode: attach_mode,
+                })
+                .await?;
+
+            let mut session_agent = cfg.defaults.agent.clone();
+            let mut session_ws = String::new();
+            if let DaemonResponse::SessionAttached { session, .. } = &resp {
+                session_agent = session.agent_id.clone();
+                session_ws = session.workspace_cwd.clone();
+                if session.status == SessionStatus::Interrupted
+                    && let Some(resolved_agent) = resolve_agent(&session.agent_id, &cfg.agents)
+                {
+                    if !cli.json && !use_tui {
+                        println!("[daemon] resuming interrupted session {sid} via ACP...");
+                    }
+                    let _ = client
+                        .request(DaemonRequest::SessionResume {
+                            session_id: sid,
+                            command: resolved_agent.command,
+                            args: resolved_agent.args,
+                            additional_directories: Vec::new(),
+                            permission_mode: session.permission_mode,
+                            extra_env: Vec::new(),
+                            protocol_preference: cfg.defaults.protocol_preference,
+                            auth_mode: effective_auth,
+                            native_codex: false,
+                        })
+                        .await;
+                }
+            }
+
+            if effective_auth == AuthMode::LocalBroker {
+                let vault = Arc::new(OsKeyringVault::new());
+                let _broker_task =
+                    start_broker_for_session(&client, vault, sid, &session_agent).await?;
+            }
+
+            let opts = AttachSessionOptions {
+                host_alias: target_host,
+                session_id: sid,
+                agent_id: session_agent,
+                workspace: session_ws,
+                worktree_name: None,
+                auth_mode: effective_auth,
+                attach_mode,
+                one_shot_prompt: prompt,
+                attach_files,
+                batch: cli.batch,
+                json_mode: cli.json,
+                use_tui,
+                ssh_backend,
+            };
+            attach_and_interact(&cfg, client, bridge, opts).await?;
+        }
+        Commands::Session { action } => match action {
+            SessionAction::Stop { session_id, host } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let sid = Uuid::parse_str(&session_id).context("invalid session UUID")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                client
+                    .request(DaemonRequest::SessionStop { session_id: sid })
+                    .await?;
+                println!("Stopped session {sid}");
+            }
+            SessionAction::Takeover { session_id, host } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let sid = Uuid::parse_str(&session_id).context("invalid session UUID")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                client
+                    .request(DaemonRequest::SessionTakeover { session_id: sid })
+                    .await?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"session_id": sid, "takeover": true})
+                    );
+                } else {
+                    println!("Claimed controller lease for session {sid}");
+                }
+            }
+        },
+        Commands::Disconnect => {
+            ctx.host = None;
+            ctx.workspace = None;
+            ctx.save(&paths)?;
+            println!("Cleared local host/workspace context (remote sessions remain running).");
+        }
+        Commands::Auth { action } => match action {
+            AuthAction::Status { agent, host } => {
+                let (target_host, resolved_agent) = resolve_auth_target(&cfg, &ctx, agent, host)?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::AuthStatus {
+                        agent_id: resolved_agent.id,
+                        command: resolved_agent.command,
+                        args: resolved_agent.args,
+                        env_allowlist: resolved_agent.env_allowlist,
+                    })
+                    .await?;
+                print_response(&resp, cli.json)?;
+            }
+            AuthAction::Login { agent, host } => {
+                let (target_host, resolved_agent) = resolve_auth_target(&cfg, &ctx, agent, host)?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let DaemonResponse::AuthStatus(probe) = client
+                    .request(DaemonRequest::AuthStatus {
+                        agent_id: resolved_agent.id.clone(),
+                        command: resolved_agent.command,
+                        args: resolved_agent.args,
+                        env_allowlist: resolved_agent.env_allowlist,
+                    })
+                    .await?
+                else {
+                    anyhow::bail!("unexpected AuthStatus response");
+                };
+                if let Some(cmd_vec) = probe.login_command {
+                    let host_cfg = cfg.hosts.get(&target_host);
+                    let destination = host_cfg
+                        .map(|h| h.destination.as_str())
+                        .unwrap_or(target_host.as_str());
+                    let port = host_cfg.and_then(|h| h.port);
+                    let identity = host_cfg.and_then(|h| h.identity_file.as_deref());
+                    let resolved =
+                        resolve_ssh_target(&cfg.ssh.binary, destination, port, identity).await?;
+                    let transport = OpenSshTransport::new(cfg.ssh.clone());
+                    let endpoint = SshEndpoint {
+                        destination: &resolved.destination,
+                        port: Some(resolved.port),
+                        identity_file: identity,
+                        batch_mode: cli.batch,
+                    };
+                    let inner_cmd = shell_join_posix(&cmd_vec);
+                    let remote_cmd = format!("sh -lc 'exec {inner_cmd}'");
+                    if !cli.json {
+                        println!(
+                            "[auth] launching interactive login on `{target_host}`: {}",
+                            cmd_vec.join(" ")
+                        );
+                    }
+                    let code = transport.run_interactive_tty(endpoint, &remote_cmd).await?;
+                    if code != Some(0) {
+                        anyhow::bail!("remote login command exited with status {code:?}");
+                    }
+                } else {
+                    println!("{}", probe.login_hint);
+                }
+            }
+            AuthAction::Logout { agent, host } => {
+                let (target_host, resolved_agent) = resolve_auth_target(&cfg, &ctx, agent, host)?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::AuthLogout {
+                        agent_id: resolved_agent.id,
+                    })
+                    .await?;
+                print_response(&resp, cli.json)?;
+            }
+        },
+        Commands::Secret { action } => {
+            let vault = OsKeyringVault::new();
+            run_secret_command(&vault, action, cli.json)?;
+        }
+        Commands::Worktree { action } => match action {
+            WorktreeAction::Create {
+                repo_path,
+                name,
+                branch,
+                create_branch,
+                host,
+            } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::WorktreeCreate {
+                        repo_path,
+                        spec: WorktreeSpec {
+                            name,
+                            branch,
+                            create_branch,
+                        },
+                    })
+                    .await?;
+                print_response(&resp, cli.json)?;
+            }
+            WorktreeAction::List { repo_path, host } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::WorktreeList { repo_path })
+                    .await?;
+                print_response(&resp, cli.json)?;
+            }
+            WorktreeAction::Remove {
+                worktree_path,
+                force,
+                host,
+            } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::WorktreeRemove {
+                        worktree_path,
+                        force,
+                    })
+                    .await?;
+                print_response(&resp, cli.json)?;
+            }
+        },
+        Commands::Daemon { action } => match action {
+            DaemonAction::Status { host } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client.request(DaemonRequest::Status).await?;
+                print_response(&resp, cli.json)?;
+            }
+            DaemonAction::Restart { host, force } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let (client, bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                if let DaemonResponse::Status(st) = client.request(DaemonRequest::Status).await?
+                    && st.active_sessions > 0
+                    && !force
+                {
+                    anyhow::bail!(
+                        "{} active session(s) running on `{target_host}`; pass --force to restart anyway",
+                        st.active_sessions
+                    );
+                }
+                let _ = client.request(DaemonRequest::Shutdown).await?;
+                drop(client);
+                drop(bridge);
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let (new_client, _new_bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let status = new_client.request(DaemonRequest::Status).await?;
+                if !cli.json {
+                    println!("Restarted remote-agentsd on `{target_host}`.");
+                }
+                print_response(&status, cli.json)?;
+            }
+            DaemonAction::Stop { host } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let _ = client.request(DaemonRequest::Shutdown).await?;
+                println!("Stopped remote-agentsd on `{target_host}`.");
+            }
+        },
+    }
+
+    Ok(())
+}
+
+fn resolve_auth_target(
+    cfg: &AppConfig,
+    ctx: &LocalContext,
+    agent: Option<String>,
+    host: Option<String>,
+) -> anyhow::Result<(String, ra_config::AgentCatalogEntry)> {
+    let target_host = host
+        .or_else(|| ctx.host.clone())
+        .context("no active host; pass --host")?;
+    let agent_name = agent
+        .or_else(|| ctx.agent.clone())
+        .unwrap_or_else(|| cfg.defaults.agent.clone());
+    let resolved_agent = resolve_agent(&agent_name, &cfg.agents)
+        .ok_or_else(|| ra_config::ConfigError::UnknownAgent(agent_name.clone()))?;
+    Ok((target_host, resolved_agent))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_start_flow(
+    cfg: &AppConfig,
+    ctx: &mut LocalContext,
+    paths: &AppPaths,
+    args: StartArgs,
+    batch: bool,
+    json_mode: bool,
+    use_tui: bool,
+    ssh_backend: SshBackendKind,
+) -> anyhow::Result<()> {
+    let explicit_agent = args.agent.clone();
+    let target: ResolvedRunTarget = resolve_run_target(
+        cfg,
+        ctx,
+        args.agent.as_deref(),
+        args.host.as_deref(),
+        args.workspace.as_deref(),
+        args.permission.map(PermissionMode::from),
+    )?;
+    let protocol_pref: AcpProtocolPreference = args
+        .protocol
+        .map(AcpProtocolPreference::from)
+        .unwrap_or(cfg.defaults.protocol_preference);
+    let auth_mode: AuthMode = args
+        .auth_mode
+        .map(AuthMode::from)
+        .unwrap_or(cfg.defaults.auth_mode);
+
+    let (client, bridge) = connect_host_daemon(cfg, &target.host_alias, batch, ssh_backend).await?;
+    let client = Arc::new(client);
+
+    let DaemonResponse::Workspace(ws) = client
+        .request(DaemonRequest::WorkspaceInspect {
+            path: target.workspace.clone(),
+        })
+        .await?
+    else {
+        anyhow::bail!("unexpected workspace response");
+    };
+    if !ws.exists || !ws.is_dir {
+        anyhow::bail!("workspace `{}` does not exist on host", ws.canonical_path);
+    }
+
+    let chosen_agent = if explicit_agent.is_none()
+        && ctx.agent.is_none()
+        && let Some(pref_name) = ws.preferred_agent.as_deref()
+        && let Some(pref_entry) = resolve_agent(pref_name, &cfg.agents)
+    {
+        if !json_mode && !use_tui {
+            println!(
+                "[project] using workspace preferred_agent={}",
+                pref_entry.id
+            );
+        }
+        pref_entry
+    } else {
+        target.agent.clone()
+    };
+
+    let (effective_cwd, worktree_name) = if let Some(wt_name) = args.worktree.clone() {
+        let DaemonResponse::WorktreeReady {
+            worktree_path,
+            branch,
+            ..
+        } = client
+            .request(DaemonRequest::WorktreeCreate {
+                repo_path: ws.canonical_path.clone(),
+                spec: WorktreeSpec {
+                    name: Some(wt_name.clone()),
+                    branch: args.branch.clone(),
+                    create_branch: true,
+                },
+            })
+            .await?
+        else {
+            anyhow::bail!("unexpected WorktreeReady response");
+        };
+        if !json_mode && !use_tui {
+            println!("[worktree] isolated worktree ready: {worktree_path} (branch: {branch})");
+        }
+        (worktree_path, Some(wt_name))
+    } else {
+        (ws.canonical_path.clone(), None)
+    };
+
+    let pre_session_id = Uuid::now_v7();
+    let mut _broker_task = None;
+    if auth_mode == AuthMode::LocalBroker {
+        let vault = Arc::new(OsKeyringVault::new());
+        _broker_task =
+            Some(start_broker_for_session(&client, vault, pre_session_id, &chosen_agent.id).await?);
+    }
+
+    if !json_mode && !use_tui {
+        println!(
+            "[target] agent={} host={} workspace={} auth={auth_mode}",
+            chosen_agent.id, target.host_alias, effective_cwd
+        );
+    }
+
+    ctx.agent = Some(chosen_agent.id.clone());
+    ctx.host = Some(target.host_alias.clone());
+    ctx.workspace = Some(effective_cwd.clone());
+    let _ = ctx.save(paths);
+
+    let DaemonResponse::SessionCreated(summary) = client
+        .request(DaemonRequest::SessionCreate {
+            agent_id: chosen_agent.id.clone(),
+            command: chosen_agent.command.clone(),
+            args: chosen_agent.args.clone(),
+            cwd: effective_cwd.clone(),
+            additional_directories: args.additional_dirs,
+            permission_mode: target.permission_mode,
+            extra_env: Vec::new(),
+            protocol_preference: protocol_pref,
+            requested_session_id: Some(pre_session_id),
+            auth_mode,
+            native_codex: args.native_codex,
+        })
+        .await?
+    else {
+        anyhow::bail!("unexpected SessionCreated response");
+    };
+
+    if !json_mode && !use_tui {
+        println!(
+            "[session] created {} ({})",
+            summary.ra_session_id,
+            summary.upstream_session_id.as_deref().unwrap_or("-")
+        );
+    }
+
+    let opts = AttachSessionOptions {
+        host_alias: target.host_alias,
+        session_id: summary.ra_session_id,
+        agent_id: chosen_agent.id,
+        workspace: effective_cwd,
+        worktree_name,
+        auth_mode,
+        attach_mode: AttachMode::Controller,
+        one_shot_prompt: args.prompt,
+        attach_files: args.attach_files,
+        batch,
+        json_mode,
+        use_tui,
+        ssh_backend,
+    };
+    attach_and_interact(cfg, client, bridge, opts).await
+}
+
+async fn start_broker_for_session(
+    client: &Arc<DaemonClient>,
+    vault: Arc<dyn SecretVault>,
+    session_id: Uuid,
+    agent_id: &str,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let target = default_broker_target_for_agent(agent_id);
+    if !vault.has_secret(&target.provider_id)? {
+        return Err(SecretVaultError::Keyring {
+            provider: target.provider_id.clone(),
+            message: format!(
+                "missing API key in keyring; run `remote-agents secret set {}` first",
+                target.provider_id
+            ),
+        }
+        .into());
+    }
+
+    let ephemeral_token = format!("tok_{}", Uuid::new_v4().simple());
+    let rx = client.install_broker_handler().await;
+    let broker = Arc::new(LocalHttpBroker::new(vault, vec![target.clone()]));
+    let mux_tx = client.mux_sender();
+    let handle = tokio::spawn(async move {
+        broker.run(rx, mux_tx).await;
+    });
+
+    client
+        .request(DaemonRequest::BrokerRegister {
+            session_id,
+            providers: vec![BrokerProviderRequest {
+                provider_id: target.provider_id,
+                api_type: target.api_type,
+                ephemeral_token,
+                upstream_base_url: None,
+            }],
+        })
+        .await?;
+
+    Ok(handle)
+}
+
+async fn connect_host_daemon(
+    cfg: &AppConfig,
+    host_alias: &str,
+    batch: bool,
+    ssh_backend: SshBackendKind,
+) -> anyhow::Result<(DaemonClient, SshBridgeProcess)> {
+    let host_cfg = cfg.hosts.get(host_alias);
+    let destination = host_cfg
+        .map(|h| h.destination.as_str())
+        .unwrap_or(host_alias);
+    let port = host_cfg.and_then(|h| h.port);
+    let identity = host_cfg.and_then(|h| h.identity_file.as_deref());
+
+    let resolved = resolve_ssh_target(&cfg.ssh.binary, destination, port, identity).await?;
+    let endpoint = SshEndpoint {
+        destination: &resolved.destination,
+        port: Some(resolved.port),
+        identity_file: identity,
+        batch_mode: batch,
+    };
+
+    let bridge = match ssh_backend {
+        SshBackendKind::OpenSsh => {
+            let transport = OpenSshTransport::new(cfg.ssh.clone());
+            let boot = DaemonBootstrapper::new(&transport);
+            let (_outcome, bridge) = boot
+                .connect_bridge(endpoint, cfg.daemon.prefer_systemd_user)
+                .await?;
+            bridge
+        }
+        SshBackendKind::Russh => {
+            #[cfg(feature = "russh-transport")]
+            {
+                let transport = ra_ssh::RusshTransport::new(cfg.ssh.clone());
+                let boot = DaemonBootstrapper::new(&transport);
+                let (_outcome, bridge) = boot
+                    .connect_bridge(endpoint, cfg.daemon.prefer_systemd_user)
+                    .await?;
+                bridge
+            }
+            #[cfg(not(feature = "russh-transport"))]
+            {
+                let _ = endpoint;
+                anyhow::bail!(
+                    "russh backend requested, but `remote-agents` was compiled without `--features russh-transport`"
+                );
+            }
+        }
+    };
+
+    let client = DaemonClient::connect_stream(bridge.stdout, bridge.stdin).await?;
+    let placeholder_bridge = SshBridgeProcess {
+        child: bridge.child,
+        stdin: Box::pin(tokio::io::sink()),
+        stdout: Box::pin(tokio::io::empty()),
+        _guard: bridge._guard,
+    };
+    Ok((client, placeholder_bridge))
+}
+
+struct AttachSessionOptions {
+    host_alias: String,
+    session_id: Uuid,
+    agent_id: String,
+    workspace: String,
+    worktree_name: Option<String>,
+    auth_mode: AuthMode,
+    attach_mode: AttachMode,
+    one_shot_prompt: Option<String>,
+    attach_files: Vec<PathBuf>,
+    batch: bool,
+    json_mode: bool,
+    use_tui: bool,
+    ssh_backend: SshBackendKind,
+}
+
+async fn attach_and_interact(
+    cfg: &AppConfig,
+    client: Arc<DaemonClient>,
+    bridge: SshBridgeProcess,
+    opts: AttachSessionOptions,
+) -> anyhow::Result<()> {
+    if opts.use_tui {
+        return attach_and_interact_tui(cfg, client, bridge, opts).await;
+    }
+
+    let mut client = client;
+    let mut _bridge = bridge;
+    let mut last_seen_seq = 0_u64;
+    let mut prompt_sent = false;
+    let mut attach_mode = opts.attach_mode;
+    let mut line_rx = if opts.one_shot_prompt.is_none() {
+        Some(spawn_stdin_reader())
+    } else {
+        None
+    };
+
+    'reconnect: loop {
+        let DaemonResponse::SessionAttached {
+            session,
+            events,
+            assigned_role,
+            controller_client_id,
+        } = client
+            .request(DaemonRequest::SessionAttach {
+                session_id: opts.session_id,
+                after_seq: last_seen_seq,
+                mode: attach_mode,
+            })
+            .await?
+        else {
+            anyhow::bail!("unexpected SessionAttached response");
+        };
+
+        let mut current_role = assigned_role;
+        if !opts.json_mode && current_role == AttachmentRole::Observer {
+            println!(
+                "[lock] attached as [ReadOnly] observer (controller: {}; use `--takeover` or `/takeover` to claim write control)",
+                controller_client_id.as_deref().unwrap_or("none")
+            );
+        }
+
+        for ev in &events {
+            if ev.seq > last_seen_seq {
+                last_seen_seq = ev.seq;
+                render_event(ev, opts.json_mode);
+            }
+        }
+
+        if let Some(prompt_text) = &opts.one_shot_prompt {
+            if !prompt_sent {
+                send_prompt_maybe_with_attachments(
+                    &client,
+                    opts.session_id,
+                    prompt_text.clone(),
+                    &opts.attach_files,
+                )
+                .await?;
+                prompt_sent = true;
+            }
+
+            while let Some(ev) = client.next_event().await {
+                if ev.seq != 0 && ev.seq <= last_seen_seq {
+                    continue;
+                }
+                if ev.seq > last_seen_seq {
+                    last_seen_seq = ev.seq;
+                }
+                render_event(&ev, opts.json_mode);
+                match ev.event {
+                    NormalizedSessionEvent::PermissionRequested {
+                        approval_id,
+                        options,
+                        ..
+                    } => {
+                        let decision = prompt_permission_decision(&options);
+                        client
+                            .request(DaemonRequest::SessionRespondPermission {
+                                session_id: opts.session_id,
+                                approval_id,
+                                decision,
+                            })
+                            .await?;
+                    }
+                    NormalizedSessionEvent::TurnCompleted { .. }
+                    | NormalizedSessionEvent::AgentExited { .. }
+                    | NormalizedSessionEvent::AuthRequired { .. } => {
+                        let _ = client
+                            .request(DaemonRequest::SessionDetach {
+                                session_id: opts.session_id,
+                            })
+                            .await;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            if !opts.json_mode
+                && session.status == SessionStatus::Interrupted
+                && last_seen_seq == events.last().map_or(0, |e| e.seq)
+            {
+                println!("[notice] prior daemon run was interrupted; transcript replayed above.");
+            }
+            if !opts.json_mode {
+                print!(
+                    "{}",
+                    if current_role == AttachmentRole::Observer {
+                        "[readonly]> "
+                    } else {
+                        "you> "
+                    }
+                );
+                let _ = std::io::stdout().flush();
+            }
+
+            let rx = line_rx.as_mut().expect("interactive stdin channel");
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        let _ = client.request(DaemonRequest::SessionCancel { session_id: opts.session_id }).await;
+                        if !opts.json_mode {
+                            println!("\n[cancelled active turn; type `/detach` or Ctrl+D to exit]");
+                            print!("you> ");
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                    maybe_ev = client.next_event() => {
+                        let Some(ev) = maybe_ev else {
+                            break;
+                        };
+                        if ev.seq != 0 && ev.seq <= last_seen_seq {
+                            continue;
+                        }
+                        if ev.seq > last_seen_seq {
+                            last_seen_seq = ev.seq;
+                        }
+                        render_event(&ev, opts.json_mode);
+                        match ev.event {
+                            NormalizedSessionEvent::PermissionRequested { approval_id, options, .. } => {
+                                if current_role == AttachmentRole::Controller {
+                                    let decision = prompt_permission_decision(&options);
+                                    client.request(DaemonRequest::SessionRespondPermission {
+                                        session_id: opts.session_id,
+                                        approval_id,
+                                        decision,
+                                    }).await?;
+                                }
+                            }
+                            NormalizedSessionEvent::DetachedByTakeover { .. } => {
+                                current_role = AttachmentRole::Observer;
+                                if !opts.json_mode {
+                                    print!("[readonly]> ");
+                                    let _ = std::io::stdout().flush();
+                                }
+                            }
+                            NormalizedSessionEvent::TurnCompleted { .. } => {
+                                if !opts.json_mode {
+                                    print!("you> ");
+                                    let _ = std::io::stdout().flush();
+                                }
+                            }
+                            NormalizedSessionEvent::AgentExited { .. } => return Ok(()),
+                            _ => {}
+                        }
+                    }
+                    maybe_line = rx.recv() => {
+                        let Some(input) = maybe_line else {
+                            let _ = client.request(DaemonRequest::SessionDetach { session_id: opts.session_id }).await;
+                            return Ok(());
+                        };
+                        if input.is_empty() {
+                            if !opts.json_mode {
+                                print!("you> ");
+                                let _ = std::io::stdout().flush();
+                            }
+                            continue;
+                        }
+                        if input == "/detach" || input == "/exit" || input == "/quit" {
+                            let _ = client.request(DaemonRequest::SessionDetach { session_id: opts.session_id }).await;
+                            if !opts.json_mode {
+                                println!("Detached. Reattach with: remote-agents resume {}", opts.session_id);
+                            }
+                            return Ok(());
+                        }
+                        if input == "/takeover" {
+                            client.request(DaemonRequest::SessionTakeover { session_id: opts.session_id }).await?;
+                            current_role = AttachmentRole::Controller;
+                            if !opts.json_mode {
+                                println!("[lock] claimed controller write lease.");
+                                print!("you> ");
+                                let _ = std::io::stdout().flush();
+                            }
+                            continue;
+                        }
+                        if current_role == AttachmentRole::Observer {
+                            if !opts.json_mode {
+                                println!("[readonly] write blocked; run `/takeover` to claim control.");
+                                print!("[readonly]> ");
+                                let _ = std::io::stdout().flush();
+                            }
+                            continue;
+                        }
+                        send_prompt_maybe_with_attachments(
+                            &client,
+                            opts.session_id,
+                            input,
+                            &opts.attach_files,
+                        ).await?;
+                    }
+                }
+            }
+        }
+
+        if !opts.json_mode {
+            eprintln!(
+                "\n[ssh] connection lost (session {} remains running on `{}`). Press Ctrl+C to abort.",
+                opts.session_id, opts.host_alias
+            );
+        }
+
+        for attempt in 0_u32.. {
+            let delay_ms = reconnect_backoff_ms(attempt, jitter_seed(attempt));
+            if !opts.json_mode {
+                eprintln!("[ssh] reconnecting in {:.1}s...", delay_ms as f64 / 1000.0);
+            }
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    if !opts.json_mode {
+                        eprintln!("[ssh] reconnect aborted. Resume later with: remote-agents resume {} --host {}", opts.session_id, opts.host_alias);
+                    }
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+            }
+
+            match connect_host_daemon(cfg, &opts.host_alias, opts.batch, opts.ssh_backend).await {
+                Ok((new_client, new_bridge)) => {
+                    client = Arc::new(new_client);
+                    _bridge = new_bridge;
+                    attach_mode = AttachMode::Controller;
+                    if !opts.json_mode {
+                        eprintln!(
+                            "[ssh] reconnected to `{}` (resuming from seq {last_seen_seq})",
+                            opts.host_alias
+                        );
+                    }
+                    continue 'reconnect;
+                }
+                Err(err) => {
+                    if !opts.json_mode {
+                        eprintln!("[ssh] reconnect attempt {} failed: {err}", attempt + 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn attach_and_interact_tui(
+    cfg: &AppConfig,
+    mut client: Arc<DaemonClient>,
+    mut _bridge: SshBridgeProcess,
+    opts: AttachSessionOptions,
+) -> anyhow::Result<()> {
+    let mut app = TuiApp::new(
+        opts.session_id,
+        opts.agent_id.clone(),
+        opts.host_alias.clone(),
+        opts.workspace.clone(),
+    );
+    app.worktree_name = opts.worktree_name.clone();
+    app.set_auth_mode(opts.auth_mode);
+
+    if let Ok(DaemonResponse::Workspace(ws)) = client
+        .request(DaemonRequest::WorkspaceInspect {
+            path: opts.workspace.clone(),
+        })
+        .await
+    {
+        app.apply_workspace_info(&ws);
+    }
+
+    let mut terminal = ratatui::init();
+    let mut term_events = EventStream::new();
+    let mut last_seen_seq = 0_u64;
+    let mut attach_mode = opts.attach_mode;
+
+    let res = 'tui_reconnect: loop {
+        let attached = client
+            .request(DaemonRequest::SessionAttach {
+                session_id: opts.session_id,
+                after_seq: last_seen_seq,
+                mode: attach_mode,
+            })
+            .await;
+
+        let DaemonResponse::SessionAttached {
+            events,
+            assigned_role,
+            ..
+        } = (match attached {
+            Ok(resp) => resp,
+            Err(err) => break 'tui_reconnect Err(err),
+        })
+        else {
+            break 'tui_reconnect Err(anyhow::anyhow!("unexpected SessionAttached response"));
+        };
+
+        app.set_role(assigned_role);
+        app.set_connection_state(true, None);
+        for ev in &events {
+            if ev.seq > last_seen_seq {
+                last_seen_seq = ev.seq;
+                app.apply_session_event(ev);
+            }
+        }
+
+        if let Some(prompt) = &opts.one_shot_prompt
+            && last_seen_seq <= 1
+        {
+            let _ = send_prompt_maybe_with_attachments(
+                &client,
+                opts.session_id,
+                prompt.clone(),
+                &opts.attach_files,
+            )
+            .await;
+        }
+
+        loop {
+            if let Err(err) = terminal.draw(|f| render_tui(f, &app)) {
+                break 'tui_reconnect Err(err.into());
+            }
+            if app.should_quit {
+                let _ = client
+                    .request(DaemonRequest::SessionDetach {
+                        session_id: opts.session_id,
+                    })
+                    .await;
+                break 'tui_reconnect Ok(());
+            }
+
+            tokio::select! {
+                maybe_ev = client.next_event() => {
+                    let Some(ev) = maybe_ev else {
+                        app.set_connection_state(false, Some(1.0));
+                        break;
+                    };
+                    if ev.seq != 0 && ev.seq <= last_seen_seq {
+                        continue;
+                    }
+                    if ev.seq > last_seen_seq {
+                        last_seen_seq = ev.seq;
+                    }
+                    app.apply_session_event(&ev);
+                }
+                maybe_term = term_events.next() => {
+                    if let Some(Ok(Event::Key(key))) = maybe_term {
+                        match handle_key_event(&mut app, key) {
+                            TuiAction::None => {}
+                            TuiAction::SendPrompt(text) => {
+                                if let Err(err) = send_prompt_maybe_with_attachments(
+                                    &client,
+                                    opts.session_id,
+                                    text,
+                                    &opts.attach_files,
+                                ).await {
+                                    app.status_banner = Some(err.to_string());
+                                }
+                            }
+                            TuiAction::RespondPermission { approval_id, decision } => {
+                                let _ = client.request(DaemonRequest::SessionRespondPermission {
+                                    session_id: opts.session_id,
+                                    approval_id,
+                                    decision,
+                                }).await;
+                            }
+                            TuiAction::CancelTurn => {
+                                let _ = client.request(DaemonRequest::SessionCancel {
+                                    session_id: opts.session_id,
+                                }).await;
+                            }
+                            TuiAction::Takeover => {
+                                if client.request(DaemonRequest::SessionTakeover {
+                                    session_id: opts.session_id,
+                                }).await.is_ok() {
+                                    app.set_role(AttachmentRole::Controller);
+                                    app.status_banner = Some("Controller lease claimed".into());
+                                }
+                            }
+                            TuiAction::Detach => {
+                                let _ = client.request(DaemonRequest::SessionDetach {
+                                    session_id: opts.session_id,
+                                }).await;
+                                break 'tui_reconnect Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // SSH link lost: reconnect with exponential backoff while keeping TUI alive.
+        for attempt in 0_u32.. {
+            let delay_ms = reconnect_backoff_ms(attempt, jitter_seed(attempt));
+            app.set_connection_state(false, Some(delay_ms as f64 / 1000.0));
+            let _ = terminal.draw(|f| render_tui(f, &app));
+
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                maybe_term = term_events.next() => {
+                    if let Some(Ok(Event::Key(key))) = maybe_term
+                        && matches!(handle_key_event(&mut app, key), TuiAction::Detach | TuiAction::CancelTurn)
+                    {
+                        break 'tui_reconnect Ok(());
+                    }
+                }
+            }
+
+            if let Ok((new_client, new_bridge)) =
+                connect_host_daemon(cfg, &opts.host_alias, opts.batch, opts.ssh_backend).await
+            {
+                client = Arc::new(new_client);
+                _bridge = new_bridge;
+                attach_mode = AttachMode::Controller;
+                continue 'tui_reconnect;
+            }
+        }
+    };
+
+    ratatui::restore();
+    res
+}
+
+async fn send_prompt_maybe_with_attachments(
+    client: &DaemonClient,
+    session_id: Uuid,
+    text: String,
+    attach_files: &[PathBuf],
+) -> anyhow::Result<()> {
+    if attach_files.is_empty() {
+        client
+            .request(DaemonRequest::SessionSendPrompt { session_id, text })
+            .await?;
+        return Ok(());
+    }
+    let mut staged = Vec::with_capacity(attach_files.len());
+    for p in attach_files {
+        let (att_ref, _sha, _bytes) = client.stage_attachment(session_id, p).await?;
+        staged.push(att_ref);
+    }
+    client
+        .request(DaemonRequest::SessionSendPromptWithAttachments {
+            session_id,
+            text,
+            attachments: staged,
+        })
+        .await?;
+    Ok(())
+}
+
+fn spawn_stdin_reader() -> mpsc::UnboundedReceiver<String> {
+    let (line_tx, line_rx) = mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(tokio::io::stdin());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build();
+        if let Ok(rt) = rt {
+            rt.block_on(async move {
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim().to_string();
+                    line.clear();
+                    if line_tx.send(trimmed).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    line_rx
+}
+
+fn jitter_seed(attempt: u32) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ (u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+/// Compute exponential reconnect delay (`1s, 2s, 4s, 8s, 16s, max 30s`) with ±20% jitter.
+#[must_use]
+pub fn reconnect_backoff_ms(attempt: u32, jitter_seed: u64) -> u64 {
+    let base_secs = (1_u64 << attempt.min(5)).min(30);
+    let base_ms = base_secs * 1000;
+    let pct_offset = (jitter_seed % 41) as i64 - 20; // [-20%, +20%]
+    let delta = (base_ms as i64 * pct_offset) / 100;
+    (base_ms as i64 + delta).max(200) as u64
+}
+
+fn print_response(resp: &DaemonResponse, json_mode: bool) -> anyhow::Result<()> {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(resp)?);
+    } else {
+        println!("{resp:#?}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_scales_and_caps_with_twenty_percent_jitter() {
+        for attempt in 0..10 {
+            let cap = (1_u64 << attempt.min(5)).min(30) * 1000;
+            let low = cap * 80 / 100;
+            let high = cap * 120 / 100;
+            for seed in [0, 20, 40, 12345] {
+                let val = reconnect_backoff_ms(attempt, seed);
+                assert!(val >= low && val <= high, "attempt={attempt} val={val}");
+            }
+        }
+    }
+}

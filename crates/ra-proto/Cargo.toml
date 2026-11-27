@@ -1,0 +1,24 @@
+[package]
+name = "ra-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared wire protocol, mux framing, and normalized session events for remote-agents"
+
+[dependencies]
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "sync"] }
+uuid.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util"] }
+
+[[bench]]
+name = "mux_and_store_bench"
+harness = false

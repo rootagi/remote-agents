@@ -1,0 +1,432 @@
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use ra_proto::{AcpProtocolPreference, AuthMode, PermissionMode, SshBackendKind};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PermissionArg {
+    Ask,
+    AcceptEdits,
+    Plan,
+    Bypass,
+}
+
+impl From<PermissionArg> for PermissionMode {
+    fn from(value: PermissionArg) -> Self {
+        match value {
+            PermissionArg::Ask => Self::Ask,
+            PermissionArg::AcceptEdits => Self::AcceptEdits,
+            PermissionArg::Plan => Self::Plan,
+            PermissionArg::Bypass => Self::Bypass,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ProtocolArg {
+    Auto,
+    V1,
+    V2,
+}
+
+impl From<ProtocolArg> for AcpProtocolPreference {
+    fn from(value: ProtocolArg) -> Self {
+        match value {
+            ProtocolArg::Auto => Self::Auto,
+            ProtocolArg::V1 => Self::V1,
+            ProtocolArg::V2 => Self::V2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AuthModeArg {
+    RemoteStorage,
+    LocalBroker,
+}
+
+impl From<AuthModeArg> for AuthMode {
+    fn from(value: AuthModeArg) -> Self {
+        match value {
+            AuthModeArg::RemoteStorage => Self::RemoteStorage,
+            AuthModeArg::LocalBroker => Self::LocalBroker,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SshBackendArg {
+    #[value(name = "openssh")]
+    OpenSsh,
+    #[value(name = "russh")]
+    Russh,
+}
+
+impl From<SshBackendArg> for SshBackendKind {
+    fn from(value: SshBackendArg) -> Self {
+        match value {
+            SshBackendArg::OpenSsh => Self::OpenSsh,
+            SshBackendArg::Russh => Self::Russh,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "remote-agents", version = env!("CARGO_PKG_VERSION"))]
+#[command(about = "Universal SSH-based remote AI coding agent manager")]
+pub struct Cli {
+    /// Emit machine-readable JSON output
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Override configuration file path
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Fail instead of prompting during OpenSSH auth or host-key verification
+    #[arg(long, global = true)]
+    pub batch: bool,
+
+    /// Enable verbose diagnostic logging
+    #[arg(short, long, global = true)]
+    pub verbose: bool,
+
+    /// Launch interactive split-pane ratatui terminal UI
+    #[arg(long, global = true, conflicts_with = "no_tui")]
+    pub tui: bool,
+
+    /// Force plain streaming CLI mode instead of TUI
+    #[arg(long = "no-tui", global = true)]
+    pub no_tui: bool,
+
+    /// Select SSH transport backend (`openssh` or `russh`)
+    #[arg(long, global = true, value_enum)]
+    pub ssh_backend: Option<SshBackendArg>,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Initialize local config or bootstrap remote-agentsd onto a host
+    Install {
+        /// Optional SSH host alias or user@host to bootstrap immediately
+        host: Option<String>,
+    },
+    /// Diagnose local OpenSSH and optional remote host/agent readiness
+    Doctor {
+        /// Optional SSH host to inspect
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// List supported AI agents (and optionally check remote host installation status)
+    Agents {
+        /// Optional SSH host to inspect remote availability
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Select active AI agent or manage remote agent installation (`agent install <name>`)
+    Agent(AgentArgs),
+    /// List concrete SSH hosts discovered from ~/.ssh/config and config.toml
+    Hosts,
+    /// Manage saved host entries in config.toml
+    Host {
+        #[command(subcommand)]
+        action: HostAction,
+    },
+    /// Resolve, connect, and verify/bootstrap remote-agentsd on a host
+    Connect { host: String },
+    /// Select and validate a workspace path on the active (or specified) host
+    Workspace {
+        path: String,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Start an agent session using resolved (agent, host, workspace) context
+    Start(StartArgs),
+    /// One-command workflow: resolve agent, host, and workspace, bootstrap, and attach
+    Run(RunArgs),
+    /// Show active context and remote daemon/session status
+    Status {
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// List persistent sessions on a remote host
+    Sessions {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Attach or resume an existing session by ID
+    Attach {
+        session_id: String,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Evict any existing controller client and claim write control
+        #[arg(long)]
+        takeover: bool,
+        /// Attach strictly as read-only observer even if unowned
+        #[arg(long, conflicts_with = "takeover")]
+        readonly: bool,
+        #[arg(long, value_enum)]
+        auth_mode: Option<AuthModeArg>,
+        #[arg(long = "attach-file")]
+        attach_files: Vec<PathBuf>,
+    },
+    /// Alias for `attach`
+    Resume {
+        session_id: String,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Evict any existing controller client and claim write control
+        #[arg(long)]
+        takeover: bool,
+        /// Attach strictly as read-only observer even if unowned
+        #[arg(long, conflicts_with = "takeover")]
+        readonly: bool,
+        #[arg(long, value_enum)]
+        auth_mode: Option<AuthModeArg>,
+        #[arg(long = "attach-file")]
+        attach_files: Vec<PathBuf>,
+    },
+    /// Session management commands
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
+    /// Clear active local host context (does not stop remote running agents)
+    Disconnect,
+    /// Check or manage remote agent authentication status (Model A)
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
+    /// Manage local OS keyring credentials for Model B local broker (`--auth-mode=local-broker`)
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
+    },
+    /// Create, list, or remove isolated Git worktrees on a remote host
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
+    },
+    /// Manage the remote daemon lifecycle
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct AgentArgs {
+    /// Agent name to select as active default
+    pub name: Option<String>,
+
+    /// List built-in agents
+    #[arg(long)]
+    pub list: bool,
+
+    #[command(subcommand)]
+    pub action: Option<AgentSubcommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentSubcommand {
+    /// Install or verify an ACP agent runtime on a remote host
+    Install {
+        name: String,
+        #[arg(long)]
+        host: Option<String>,
+        /// Override npm package spec
+        #[arg(long)]
+        npm: Option<String>,
+        /// HTTPS URL of a standalone binary to install with optional SHA-256 verification
+        #[arg(long)]
+        url: Option<String>,
+        /// Expected hex SHA-256 checksum for `--url`
+        #[arg(long)]
+        sha256: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HostAction {
+    Add {
+        alias: String,
+        destination: String,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        identity: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+    Remove {
+        alias: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct StartArgs {
+    #[arg(long)]
+    pub agent: Option<String>,
+    #[arg(long)]
+    pub host: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<String>,
+    #[arg(long = "add-dir")]
+    pub additional_dirs: Vec<String>,
+    #[arg(long, value_enum)]
+    pub permission: Option<PermissionArg>,
+    #[arg(long, value_enum)]
+    pub protocol: Option<ProtocolArg>,
+    #[arg(long, value_enum)]
+    pub auth_mode: Option<AuthModeArg>,
+    /// Create and enter an isolated Git worktree (`~/.local/share/remote-agents/worktrees/.../<name>`)
+    #[arg(long)]
+    pub worktree: Option<String>,
+    /// Branch name to use or create with `--worktree`
+    #[arg(long)]
+    pub branch: Option<String>,
+    /// Local files or images to stream securely (`<= 10 MiB`) into the remote session
+    #[arg(long = "attach-file")]
+    pub attach_files: Vec<PathBuf>,
+    /// Use native Rust `codex app-server --stdio` adapter (requires `native-codex` feature)
+    #[arg(long)]
+    pub native_codex: bool,
+    /// Run a single non-interactive prompt and exit once the turn finishes
+    #[arg(short, long)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    pub agent: String,
+    pub host: String,
+    pub workspace: Option<String>,
+    #[arg(long = "add-dir")]
+    pub additional_dirs: Vec<String>,
+    #[arg(long, value_enum)]
+    pub permission: Option<PermissionArg>,
+    #[arg(long, value_enum)]
+    pub protocol: Option<ProtocolArg>,
+    #[arg(long, value_enum)]
+    pub auth_mode: Option<AuthModeArg>,
+    /// Create and enter an isolated Git worktree (`~/.local/share/remote-agents/worktrees/.../<name>`)
+    #[arg(long)]
+    pub worktree: Option<String>,
+    /// Branch name to use or create with `--worktree`
+    #[arg(long)]
+    pub branch: Option<String>,
+    /// Local files or images to stream securely (`<= 10 MiB`) into the remote session
+    #[arg(long = "attach-file")]
+    pub attach_files: Vec<PathBuf>,
+    /// Use native Rust `codex app-server --stdio` adapter (requires `native-codex` feature)
+    #[arg(long)]
+    pub native_codex: bool,
+    /// Run a single non-interactive prompt and exit once the turn finishes
+    #[arg(short, long)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionAction {
+    Stop {
+        session_id: String,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    Takeover {
+        session_id: String,
+        #[arg(long)]
+        host: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthAction {
+    Status {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    Login {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    Logout {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretAction {
+    /// Store an API key securely in the local OS keyring (prompts without echoing)
+    Set { provider: String },
+    /// Check which providers have credentials stored in the local OS keyring
+    Status { provider: Option<String> },
+    /// Remove a stored API key from the local OS keyring
+    Delete { provider: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorktreeAction {
+    /// Create an isolated Git worktree on the remote host
+    Create {
+        repo_path: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        create_branch: bool,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// List Git worktrees for a remote repository
+    List {
+        repo_path: String,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Remove an isolated remote Git worktree
+    Remove {
+        worktree_path: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        host: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonAction {
+    Status {
+        #[arg(long)]
+        host: Option<String>,
+    },
+    Restart {
+        #[arg(long)]
+        host: Option<String>,
+        /// Restart even if active sessions are running
+        #[arg(long)]
+        force: bool,
+    },
+    Stop {
+        #[arg(long)]
+        host: Option<String>,
+    },
+}
