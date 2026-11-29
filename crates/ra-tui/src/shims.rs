@@ -905,6 +905,7 @@ pub(crate) mod app_event {
             chain_reasoning: bool,
         },
         SelectMode(String),
+        RewindToCheckpoint(u32),
     }
 }
 

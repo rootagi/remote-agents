@@ -1,7 +1,7 @@
 use crate::broker::{LocalHttpBroker, default_broker_target_for_agent};
 use crate::cli::{
     AgentArgs, AgentSubcommand, AuthAction, Cli, Commands, DaemonAction, HostAction, SessionAction,
-    StartArgs, WorktreeAction,
+    SessionsAction, StartArgs, WorktreeAction,
 };
 use crate::client::DaemonClient;
 use crate::doctor::run_doctor;
@@ -319,31 +319,66 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&ctx)?);
             }
         }
-        Commands::Sessions { host, all } => {
-            let target_host = host
-                .or_else(|| ctx.host.clone())
-                .context("no active host; pass --host")?;
-            let (client, _bridge) =
-                connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
-            let resp = client
-                .request(DaemonRequest::SessionList {
-                    include_closed: all,
-                })
-                .await?;
-            if cli.json {
-                print_response(&resp, true)?;
-            } else if let DaemonResponse::SessionList(list) = resp {
-                if list.is_empty() {
-                    println!("No sessions on `{target_host}`.");
-                } else {
-                    for s in list {
-                        println!(
-                            "{}  {:<12}  {:<15}  {}",
-                            s.ra_session_id,
-                            s.agent_id,
-                            format!("{:?}", s.status),
-                            s.workspace_cwd
-                        );
+        Commands::Sessions { host, all, action } => {
+            if let Some(SessionsAction::Prune {
+                host: prune_host,
+                older_than_days,
+                keep,
+                max_events,
+                skip_snapshots,
+            }) = action
+            {
+                let target_host = prune_host
+                    .or(host)
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::SessionPrune {
+                        max_age_days: older_than_days,
+                        keep_latest: keep,
+                        max_events_per_session: max_events,
+                        include_snapshots: !skip_snapshots,
+                    })
+                    .await?;
+                if cli.json {
+                    print_response(&resp, true)?;
+                } else if let DaemonResponse::PruneReport(r) = resp {
+                    println!(
+                        "Pruned `{target_host}`: {} sessions, {} events, {} snapshots ({} bytes reclaimed)",
+                        r.sessions_deleted,
+                        r.events_deleted,
+                        r.snapshots_deleted,
+                        r.reclaimed_bytes
+                    );
+                }
+            } else {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::SessionList {
+                        include_closed: all,
+                    })
+                    .await?;
+                if cli.json {
+                    print_response(&resp, true)?;
+                } else if let DaemonResponse::SessionList(list) = resp {
+                    if list.is_empty() {
+                        println!("No sessions on `{target_host}`.");
+                    } else {
+                        for s in list {
+                            println!(
+                                "{}  {:<12}  {:<15}  {}",
+                                s.ra_session_id,
+                                s.agent_id,
+                                format!("{:?}", s.status),
+                                s.workspace_cwd
+                            );
+                        }
                     }
                 }
             }
@@ -474,6 +509,138 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                     );
                 } else {
                     println!("Claimed controller lease for session {sid}");
+                }
+            }
+            SessionAction::Checkpoints { session_id, host } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let sid = Uuid::parse_str(&session_id).context("invalid session UUID")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::CheckpointList { session_id: sid })
+                    .await?;
+                if cli.json {
+                    print_response(&resp, true)?;
+                } else if let DaemonResponse::CheckpointList(cps) = resp {
+                    if cps.is_empty() {
+                        println!("No checkpoints captured for session {sid}.");
+                    } else {
+                        for cp in cps {
+                            let short = &cp.commit_sha[..cp.commit_sha.len().min(7)];
+                            println!(
+                                "Turn {:<3}  [{}]  +{} -{} ({} files)  {}",
+                                cp.turn_number,
+                                short,
+                                cp.added,
+                                cp.removed,
+                                cp.files_changed,
+                                cp.prompt_preview
+                            );
+                        }
+                    }
+                }
+            }
+            SessionAction::Undo { session_id, host } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let sid = Uuid::parse_str(&session_id).context("invalid session UUID")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::CheckpointUndo { session_id: sid })
+                    .await?;
+                if cli.json {
+                    print_response(&resp, true)?;
+                } else if let DaemonResponse::CheckpointRestored(res) = resp {
+                    println!("{}", res.summary);
+                }
+            }
+            SessionAction::Rewind {
+                session_id,
+                turn,
+                host,
+            } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let sid = Uuid::parse_str(&session_id).context("invalid session UUID")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::CheckpointRewind {
+                        session_id: sid,
+                        turn_number: turn,
+                    })
+                    .await?;
+                if cli.json {
+                    print_response(&resp, true)?;
+                } else if let DaemonResponse::CheckpointRestored(res) = resp {
+                    println!("{}", res.summary);
+                }
+            }
+            SessionAction::Fork {
+                session_id,
+                turn,
+                name,
+                branch,
+                host,
+            } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let sid = Uuid::parse_str(&session_id).context("invalid session UUID")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::CheckpointFork {
+                        session_id: sid,
+                        turn_number: turn,
+                        name,
+                        branch,
+                    })
+                    .await?;
+                if cli.json {
+                    print_response(&resp, true)?;
+                } else if let DaemonResponse::CheckpointForked(f) = resp {
+                    println!(
+                        "Forked Turn {} -> {} (branch: {})",
+                        f.turn_number, f.worktree_path, f.branch
+                    );
+                }
+            }
+            SessionAction::Prune {
+                host,
+                older_than_days,
+                keep,
+                max_events,
+                skip_snapshots,
+            } => {
+                let target_host = host
+                    .or_else(|| ctx.host.clone())
+                    .context("no active host; pass --host")?;
+                let (client, _bridge) =
+                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                let resp = client
+                    .request(DaemonRequest::SessionPrune {
+                        max_age_days: older_than_days,
+                        keep_latest: keep,
+                        max_events_per_session: max_events,
+                        include_snapshots: !skip_snapshots,
+                    })
+                    .await?;
+                if cli.json {
+                    print_response(&resp, true)?;
+                } else if let DaemonResponse::PruneReport(r) = resp {
+                    println!(
+                        "Pruned `{target_host}`: {} sessions, {} events, {} snapshots ({} bytes reclaimed)",
+                        r.sessions_deleted,
+                        r.events_deleted,
+                        r.snapshots_deleted,
+                        r.reclaimed_bytes
+                    );
                 }
             }
         },

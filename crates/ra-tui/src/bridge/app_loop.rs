@@ -705,6 +705,73 @@ async fn execute_intent<T: RemoteTuiTransport>(
                 }
             }
         }
+        BridgeIntent::UndoLastTurn => {
+            match transport
+                .send_request(DaemonRequest::CheckpointUndo { session_id })
+                .await
+            {
+                Ok(DaemonResponse::CheckpointRestored(res)) => {
+                    widget.push_info_notice(res.summary);
+                }
+                Err(err) => {
+                    widget.push_error_notice(format!("Undo failed: {err}"));
+                }
+                Ok(_) => {}
+            }
+        }
+        BridgeIntent::OpenRewindPicker => {
+            match transport
+                .send_request(DaemonRequest::CheckpointList { session_id })
+                .await
+            {
+                Ok(DaemonResponse::CheckpointList(cps)) => {
+                    widget.open_rewind_picker(cps);
+                }
+                Err(err) => {
+                    widget.push_error_notice(format!("Could not list checkpoints: {err}"));
+                }
+                Ok(_) => {}
+            }
+        }
+        BridgeIntent::RewindToTurn(turn_number) => {
+            match transport
+                .send_request(DaemonRequest::CheckpointRewind {
+                    session_id,
+                    turn_number,
+                })
+                .await
+            {
+                Ok(DaemonResponse::CheckpointRestored(res)) => {
+                    widget.push_info_notice(res.summary);
+                }
+                Err(err) => {
+                    widget.push_error_notice(format!("Rewind to Turn {turn_number} failed: {err}"));
+                }
+                Ok(_) => {}
+            }
+        }
+        BridgeIntent::ForkCheckpoint { turn_number, name } => {
+            match transport
+                .send_request(DaemonRequest::CheckpointFork {
+                    session_id,
+                    turn_number,
+                    name,
+                    branch: None,
+                })
+                .await
+            {
+                Ok(DaemonResponse::CheckpointForked(forked)) => {
+                    widget.push_info_notice(format!(
+                        "Forked Turn {} -> worktree {} (branch: {})",
+                        forked.turn_number, forked.worktree_path, forked.branch
+                    ));
+                }
+                Err(err) => {
+                    widget.push_error_notice(format!("Fork Turn {turn_number} failed: {err}"));
+                }
+                Ok(_) => {}
+            }
+        }
         BridgeIntent::SetConfigOption { config_id, value } => {
             match transport
                 .send_request(DaemonRequest::SessionSetConfigOption {

@@ -1,4 +1,4 @@
-use crate::rpc::{EphemeralAuthFile, RemotePortInfo};
+use crate::rpc::{CheckpointSummary, EphemeralAuthFile, RemotePortInfo};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -287,5 +287,9 @@ pub enum NormalizedSessionEvent {
     /// Live-only (`seq = 0`): listening localhost ports detected inside the remote session's process tree.
     ListeningPortsChanged {
         ports: Vec<RemotePortInfo>,
+    },
+    /// Emitted when a pre-turn shadow-Git workspace checkpoint is captured.
+    CheckpointCaptured {
+        checkpoint: CheckpointSummary,
     },
 }

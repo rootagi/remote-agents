@@ -168,6 +168,13 @@ pub fn render_event(ev: &SequencedEvent, json_mode: bool) {
                 eprintln!("[ports] remote listening: {}", list.join(", "));
             }
         }
+        NormalizedSessionEvent::CheckpointCaptured { checkpoint } => {
+            eprintln!(
+                "[checkpoint] turn {} ({})",
+                checkpoint.turn_number,
+                &checkpoint.commit_sha[..checkpoint.commit_sha.len().min(7)]
+            );
+        }
     }
 }
 

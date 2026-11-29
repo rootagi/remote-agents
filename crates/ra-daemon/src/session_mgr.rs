@@ -3,9 +3,11 @@ use crate::audit::AuditLog;
 use crate::broker::BrokerManager;
 use crate::ephemeral_auth::EphemeralAuthManager;
 use crate::port_watch::discover_listening_ports;
+use crate::snapshots::WorkspaceSnapshotter;
 use crate::store::SessionStore;
 use crate::supervisor::{build_agent_env, resolve_agent_command};
 use crate::workspace::{inspect_workspace, is_within_roots};
+use crate::worktree::WorktreeManager;
 use base64::Engine;
 use ra_acp::{
     AcpAgentHandle, AcpError, AcpLaunchSpec, AcpPromptAttachment, AcpProviderEndpoint,
@@ -14,11 +16,12 @@ use ra_acp::{
 use ra_config::builtin_agents;
 use ra_proto::{
     AcpProtocolPreference, AgentPreflightStatus, AttachMode, AttachmentRef, AttachmentRole,
-    AuditAction, AuthMode, MuxFrame, NormalizedSessionEvent, PermissionDecision, PermissionMode,
-    PromptAck, SequencedEvent, SessionConfigOptionSummary, SessionStatus, SessionSummary,
-    WireError, WireErrorCode,
+    AuditAction, AuthMode, CheckpointForkResult, CheckpointRestoreResult, CheckpointSummary,
+    MuxFrame, NormalizedSessionEvent, PermissionDecision, PermissionMode, PromptAck, PruneReport,
+    RemoteGitDiffSummary, SequencedEvent, SessionConfigOptionSummary, SessionStatus,
+    SessionSummary, WireError, WireErrorCode,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -49,6 +52,7 @@ pub struct SessionManager {
     broker: Arc<BrokerManager>,
     ephemeral_auth: Arc<EphemeralAuthManager>,
     attachments: Arc<AttachmentManager>,
+    snapshots: Arc<WorkspaceSnapshotter>,
     audit: Arc<AuditLog>,
     actor_uid: u32,
 }
@@ -60,6 +64,7 @@ impl SessionManager {
         probed_env: HashMap<String, String>,
         broker: Arc<BrokerManager>,
         attachments: Arc<AttachmentManager>,
+        snapshots: Arc<WorkspaceSnapshotter>,
         audit: Arc<AuditLog>,
         actor_uid: u32,
     ) -> Self {
@@ -72,6 +77,7 @@ impl SessionManager {
             broker,
             ephemeral_auth: Arc::new(EphemeralAuthManager::default()),
             attachments,
+            snapshots,
             audit,
             actor_uid,
         }
@@ -1027,6 +1033,43 @@ impl SessionManager {
             )
             .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?;
         let _ = live.tx.send(ack_ev.clone());
+
+        // Capture a fast shadow-Git checkpoint right before the agent begins editing files.
+        if let Ok(Some(session_meta)) = self.store.get_session(session_id) {
+            let prev_cp = self.store.latest_checkpoint(session_id).ok().flatten();
+            let next_turn = prev_cp.as_ref().map(|c| c.turn_number + 1).unwrap_or(1);
+            let prev_sha = prev_cp.as_ref().map(|c| c.commit_sha.as_str());
+            match self
+                .snapshots
+                .capture_pre_turn(
+                    session_id,
+                    Path::new(&session_meta.workspace_cwd),
+                    next_turn,
+                    prev_sha,
+                    &text,
+                    ack_ev.seq,
+                    ts,
+                )
+                .await
+            {
+                Ok(cp) => {
+                    let _ = self.store.insert_checkpoint(session_id, &cp);
+                    self.emit_session_event(
+                        session_id,
+                        NormalizedSessionEvent::CheckpointCaptured { checkpoint: cp },
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        error = %err,
+                        "skipping pre-turn shadow-Git checkpoint capture"
+                    );
+                }
+            }
+        }
+
         live.pending_prompt_echoes
             .lock()
             .await
@@ -1279,6 +1322,235 @@ impl SessionManager {
             format!("uid={}", self.actor_uid),
         );
         Ok(())
+    }
+
+    pub fn list_checkpoints(&self, session_id: Uuid) -> Result<Vec<CheckpointSummary>, WireError> {
+        self.store
+            .list_checkpoints(session_id)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))
+    }
+
+    pub async fn undo_last_turn(
+        &self,
+        client_id: Uuid,
+        session_id: Uuid,
+    ) -> Result<CheckpointRestoreResult, WireError> {
+        self.ensure_controller(session_id, client_id).await?;
+        let cp = self
+            .store
+            .latest_checkpoint(session_id)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::NotFound,
+                    "no checkpoints recorded yet for this session",
+                )
+            })?;
+        self.restore_checkpoint_inner(client_id, session_id, &cp)
+            .await
+    }
+
+    pub async fn rewind_to_turn(
+        &self,
+        client_id: Uuid,
+        session_id: Uuid,
+        turn_number: u32,
+    ) -> Result<CheckpointRestoreResult, WireError> {
+        self.ensure_controller(session_id, client_id).await?;
+        let cp = self
+            .store
+            .get_checkpoint(session_id, turn_number)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::NotFound,
+                    format!("checkpoint for Turn {turn_number} not found"),
+                )
+            })?;
+        self.restore_checkpoint_inner(client_id, session_id, &cp)
+            .await
+    }
+
+    async fn restore_checkpoint_inner(
+        &self,
+        client_id: Uuid,
+        session_id: Uuid,
+        cp: &CheckpointSummary,
+    ) -> Result<CheckpointRestoreResult, WireError> {
+        let session = self
+            .store
+            .get_session(session_id)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::NotFound,
+                    format!("unknown session {session_id}"),
+                )
+            })?;
+        let res = self
+            .snapshots
+            .restore_checkpoint(session_id, Path::new(&session.workspace_cwd), cp)
+            .await?;
+        self.emit_session_event(
+            session_id,
+            NormalizedSessionEvent::Notice {
+                level: "info".into(),
+                message: res.summary.clone(),
+            },
+        )
+        .await;
+        let _ = self.audit.record(
+            &client_id.to_string(),
+            AuditAction::CheckpointRestore,
+            Some(session_id),
+            format!(
+                "turn={} sha={} restored={} removed={}",
+                res.turn_number, res.commit_sha, res.restored_files, res.removed_files
+            ),
+        );
+        Ok(res)
+    }
+
+    pub async fn diff_checkpoint(
+        &self,
+        session_id: Uuid,
+        turn_number: u32,
+    ) -> Result<RemoteGitDiffSummary, WireError> {
+        let session = self
+            .store
+            .get_session(session_id)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::NotFound,
+                    format!("unknown session {session_id}"),
+                )
+            })?;
+        let cp = self
+            .store
+            .get_checkpoint(session_id, turn_number)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::NotFound,
+                    format!("checkpoint for Turn {turn_number} not found"),
+                )
+            })?;
+        self.snapshots
+            .diff_from_checkpoint(session_id, Path::new(&session.workspace_cwd), &cp)
+            .await
+    }
+
+    pub async fn fork_checkpoint(
+        &self,
+        client_id: Uuid,
+        session_id: Uuid,
+        turn_number: u32,
+        worktree_mgr: &WorktreeManager,
+        name: Option<String>,
+        branch: Option<String>,
+    ) -> Result<CheckpointForkResult, WireError> {
+        self.ensure_controller(session_id, client_id).await?;
+        let session = self
+            .store
+            .get_session(session_id)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::NotFound,
+                    format!("unknown session {session_id}"),
+                )
+            })?;
+        let cp = self
+            .store
+            .get_checkpoint(session_id, turn_number)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::NotFound,
+                    format!("checkpoint for Turn {turn_number} not found"),
+                )
+            })?;
+        let forked = self
+            .snapshots
+            .fork_to_worktree(
+                session_id,
+                Path::new(&session.workspace_cwd),
+                &cp,
+                worktree_mgr,
+                name,
+                branch,
+            )
+            .await?;
+        let _ = self.audit.record(
+            &client_id.to_string(),
+            AuditAction::CheckpointFork,
+            Some(session_id),
+            format!(
+                "turn={} branch={} worktree={}",
+                forked.turn_number, forked.branch, forked.worktree_path
+            ),
+        );
+        Ok(forked)
+    }
+
+    pub async fn prune_sessions(
+        &self,
+        client_id: Uuid,
+        max_age_days: Option<u32>,
+        keep_latest: Option<usize>,
+        max_events_per_session: Option<usize>,
+        include_snapshots: bool,
+    ) -> Result<PruneReport, WireError> {
+        let active_ids: HashSet<Uuid> = self.live.lock().await.keys().copied().collect();
+        let (deleted_ids, events_deleted) = self
+            .store
+            .prune_sessions(
+                &active_ids,
+                now_ms(),
+                max_age_days,
+                keep_latest,
+                max_events_per_session,
+            )
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?;
+
+        let mut snapshots_deleted = 0usize;
+        let mut reclaimed_bytes = 0u64;
+        if include_snapshots {
+            for sid in &deleted_ids {
+                let bytes = self.snapshots.delete_session_snapshots(*sid).await;
+                if bytes > 0 {
+                    snapshots_deleted += 1;
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                }
+            }
+            if let Ok(retained) = self.store.list_all_session_ids() {
+                let (orphans, orphan_bytes) =
+                    self.snapshots.prune_orphan_snapshots(&retained).await;
+                snapshots_deleted += orphans;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(orphan_bytes);
+            }
+        }
+
+        let report = PruneReport {
+            sessions_deleted: deleted_ids.len(),
+            events_deleted,
+            snapshots_deleted,
+            reclaimed_bytes,
+        };
+        let _ = self.audit.record(
+            &client_id.to_string(),
+            AuditAction::SessionPrune,
+            None,
+            format!(
+                "sessions_deleted={} events_deleted={} snapshots_deleted={} reclaimed_bytes={}",
+                report.sessions_deleted,
+                report.events_deleted,
+                report.snapshots_deleted,
+                report.reclaimed_bytes
+            ),
+        );
+        Ok(report)
     }
 }
 

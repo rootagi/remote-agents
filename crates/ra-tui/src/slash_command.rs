@@ -23,6 +23,9 @@ pub enum SlashCommand {
     Takeover,
     Readonly,
     Worktree,
+    Undo,
+    Rewind,
+    Fork,
     Ports,
     Open,
     Attach,
@@ -53,6 +56,13 @@ impl SlashCommand {
             Self::Takeover => "acquire the [Controller] write lock on this session",
             Self::Readonly => "step down to [ReadOnly] observer mode",
             Self::Worktree => "inspect the active remote git worktree and branch",
+            Self::Undo => "revert the remote workspace to right before the last turn",
+            Self::Rewind => {
+                "pick a prior turn checkpoint and rewind the remote workspace (/rewind [turn])"
+            }
+            Self::Fork => {
+                "fork a prior turn checkpoint into a fresh remote git worktree (/fork <turn> [name])"
+            }
             Self::Ports => "list listening remote ports and active Mux v3 port tunnels",
             Self::Open => "tunnel a remote localhost port to 127.0.0.1 over Mux v3 (/open <port>)",
             Self::Attach => "upload a local file or image to the remote session",
@@ -80,6 +90,8 @@ impl SlashCommand {
             Self::Model
                 | Self::Reasoning
                 | Self::Mode
+                | Self::Rewind
+                | Self::Fork
                 | Self::Open
                 | Self::Attach
                 | Self::Secret

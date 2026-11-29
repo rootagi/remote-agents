@@ -1,7 +1,9 @@
 use ra_proto::{
-    NormalizedSessionEvent, PermissionMode, SequencedEvent, SessionStatus, SessionSummary,
+    CheckpointSummary, NormalizedSessionEvent, PermissionMode, SequencedEvent, SessionStatus,
+    SessionSummary,
 };
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 use thiserror::Error;
@@ -63,6 +65,20 @@ impl SessionStore {
                  title TEXT NOT NULL,
                  created_at_ms INTEGER NOT NULL,
                  resolved INTEGER NOT NULL DEFAULT 0,
+                 FOREIGN KEY (session_id) REFERENCES sessions(ra_session_id) ON DELETE CASCADE
+             );
+
+             CREATE TABLE IF NOT EXISTS session_checkpoints (
+                 session_id TEXT NOT NULL,
+                 turn_number INTEGER NOT NULL,
+                 commit_sha TEXT NOT NULL,
+                 timestamp_ms INTEGER NOT NULL,
+                 prompt_preview TEXT NOT NULL,
+                 files_changed INTEGER NOT NULL DEFAULT 0,
+                 added INTEGER NOT NULL DEFAULT 0,
+                 removed INTEGER NOT NULL DEFAULT 0,
+                 seq_anchor INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (session_id, turn_number),
                  FOREIGN KEY (session_id) REFERENCES sessions(ra_session_id) ON DELETE CASCADE
              );",
         )?;
@@ -275,6 +291,213 @@ impl SessionStore {
         }
         Ok(out)
     }
+
+    /// Persist a captured shadow-Git checkpoint for `session_id`.
+    pub fn insert_checkpoint(
+        &self,
+        session_id: Uuid,
+        cp: &CheckpointSummary,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.execute(
+            "INSERT OR REPLACE INTO session_checkpoints (
+                session_id, turn_number, commit_sha, timestamp_ms, prompt_preview,
+                files_changed, added, removed, seq_anchor
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                session_id.to_string(),
+                cp.turn_number as i64,
+                cp.commit_sha,
+                cp.timestamp_ms,
+                cp.prompt_preview,
+                cp.files_changed as i64,
+                cp.added as i64,
+                cp.removed as i64,
+                cp.seq_anchor as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List all checkpoints for `session_id` ordered by ascending `turn_number`.
+    pub fn list_checkpoints(&self, session_id: Uuid) -> Result<Vec<CheckpointSummary>, StoreError> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let mut stmt = conn.prepare(
+            "SELECT turn_number, commit_sha, timestamp_ms, prompt_preview,
+                    files_changed, added, removed, seq_anchor
+             FROM session_checkpoints
+             WHERE session_id = ?1
+             ORDER BY turn_number ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id.to_string()], row_to_checkpoint)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Fetch a specific checkpoint by `(session_id, turn_number)`.
+    pub fn get_checkpoint(
+        &self,
+        session_id: Uuid,
+        turn_number: u32,
+    ) -> Result<Option<CheckpointSummary>, StoreError> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.query_row(
+            "SELECT turn_number, commit_sha, timestamp_ms, prompt_preview,
+                    files_changed, added, removed, seq_anchor
+             FROM session_checkpoints
+             WHERE session_id = ?1 AND turn_number = ?2",
+            params![session_id.to_string(), turn_number as i64],
+            row_to_checkpoint,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Fetch the most recent checkpoint for `session_id`.
+    pub fn latest_checkpoint(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<CheckpointSummary>, StoreError> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        conn.query_row(
+            "SELECT turn_number, commit_sha, timestamp_ms, prompt_preview,
+                    files_changed, added, removed, seq_anchor
+             FROM session_checkpoints
+             WHERE session_id = ?1
+             ORDER BY turn_number DESC
+             LIMIT 1",
+            params![session_id.to_string()],
+            row_to_checkpoint,
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Prune inactive sessions older than `max_age_days` or beyond `keep_latest`, and optionally
+    /// trim per-session event histories to the newest `max_events_per_session` rows.
+    ///
+    /// Live sessions in `active_ids` are never deleted (though their oldest events may still be
+    /// trimmed if `max_events_per_session` is explicitly set).
+    pub fn prune_sessions(
+        &self,
+        active_ids: &HashSet<Uuid>,
+        now_ms: i64,
+        max_age_days: Option<u32>,
+        keep_latest: Option<usize>,
+        max_events_per_session: Option<usize>,
+    ) -> Result<(Vec<Uuid>, usize), StoreError> {
+        let mut conn = self.conn.lock().expect("sqlite lock");
+
+        // Load all sessions ordered newest-first.
+        let mut all_sessions: Vec<(Uuid, i64)> = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT ra_session_id, updated_at_ms FROM sessions ORDER BY updated_at_ms DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (id_str, updated) = row?;
+                if let Ok(id) = Uuid::parse_str(&id_str) {
+                    all_sessions.push((id, updated));
+                }
+            }
+        }
+
+        let cutoff_ms = max_age_days
+            .map(|days| now_ms.saturating_sub((days as i64).saturating_mul(86_400_000)));
+        let mut to_delete = Vec::new();
+        let mut inactive_seen = 0usize;
+        for (id, updated_at_ms) in &all_sessions {
+            if active_ids.contains(id) {
+                continue;
+            }
+            inactive_seen += 1;
+            let too_old = cutoff_ms.is_some_and(|cutoff| *updated_at_ms < cutoff);
+            let over_keep = keep_latest.is_some_and(|keep| inactive_seen > keep);
+            if too_old || over_keep {
+                to_delete.push(*id);
+            }
+        }
+
+        let mut events_deleted = 0usize;
+        let tx = conn.transaction()?;
+        for sid in &to_delete {
+            let sid_str = sid.to_string();
+            let ev_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM session_events WHERE session_id = ?1",
+                    params![&sid_str],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            events_deleted += ev_count.max(0) as usize;
+            tx.execute(
+                "DELETE FROM sessions WHERE ra_session_id = ?1",
+                params![&sid_str],
+            )?;
+        }
+
+        if let Some(max_ev) = max_events_per_session {
+            let deleted_set: HashSet<Uuid> = to_delete.iter().copied().collect();
+            for (sid, _) in &all_sessions {
+                if deleted_set.contains(sid) {
+                    continue;
+                }
+                let sid_str = sid.to_string();
+                let trimmed = tx.execute(
+                    "DELETE FROM session_events
+                     WHERE session_id = ?1
+                       AND seq NOT IN (
+                           SELECT seq FROM session_events
+                           WHERE session_id = ?1
+                           ORDER BY seq DESC
+                           LIMIT ?2
+                       )",
+                    params![&sid_str, max_ev as i64],
+                )?;
+                events_deleted += trimmed;
+            }
+        }
+        tx.commit()?;
+
+        if !to_delete.is_empty() || events_deleted > 0 {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+        }
+
+        Ok((to_delete, events_deleted))
+    }
+
+    /// Return all currently stored session UUIDs.
+    pub fn list_all_session_ids(&self) -> Result<HashSet<Uuid>, StoreError> {
+        let conn = self.conn.lock().expect("sqlite lock");
+        let mut stmt = conn.prepare("SELECT ra_session_id FROM sessions")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            if let Ok(id) = Uuid::parse_str(&row?) {
+                out.insert(id);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_checkpoint(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckpointSummary> {
+    Ok(CheckpointSummary {
+        turn_number: row.get::<_, i64>(0)? as u32,
+        commit_sha: row.get(1)?,
+        timestamp_ms: row.get(2)?,
+        prompt_preview: row.get(3)?,
+        files_changed: row.get::<_, i64>(4)? as u32,
+        added: row.get::<_, i64>(5)? as u32,
+        removed: row.get::<_, i64>(6)? as u32,
+        seq_anchor: row.get::<_, i64>(7)? as u64,
+    })
 }
 
 fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionSummary, StoreError>> {
@@ -391,5 +614,71 @@ mod tests {
             SessionStatus::Interrupted
         );
         assert_eq!(store.events_after(sid, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn prunes_old_sessions_and_excess_events_preserving_active() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::open(&dir.path().join("sessions.db")).unwrap();
+
+        let mk = |status: SessionStatus, updated_at_ms: i64| SessionSummary {
+            ra_session_id: Uuid::now_v7(),
+            agent_id: "codex".into(),
+            upstream_session_id: None,
+            workspace_cwd: "/tmp".into(),
+            title: None,
+            status,
+            permission_mode: PermissionMode::Ask,
+            created_at_ms: updated_at_ms,
+            updated_at_ms,
+            last_seq: 0,
+        };
+
+        let active = mk(SessionStatus::Running, 1_000);
+        let old_closed = mk(SessionStatus::Closed, 1_000);
+        let fresh_closed = mk(SessionStatus::Closed, 100 * 86_400_000);
+        for s in [&active, &old_closed, &fresh_closed] {
+            store.insert_session(s).unwrap();
+            for i in 0..5 {
+                store
+                    .append_event(
+                        s.ra_session_id,
+                        s.updated_at_ms + i,
+                        NormalizedSessionEvent::MessageChunk {
+                            text: format!("msg {i}"),
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+
+        let mut active_set = HashSet::new();
+        active_set.insert(active.ra_session_id);
+        let now_ms = 101 * 86_400_000;
+
+        let (deleted, events_deleted) = store
+            .prune_sessions(&active_set, now_ms, Some(30), None, Some(2))
+            .unwrap();
+        assert_eq!(deleted, vec![old_closed.ra_session_id]);
+        // 5 events from old_closed + 3 trimmed from active + 3 trimmed from fresh_closed = 11
+        assert_eq!(events_deleted, 11);
+        assert!(
+            store
+                .get_session(old_closed.ra_session_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.get_session(active.ra_session_id).unwrap().is_some());
+        assert_eq!(
+            store.events_after(active.ra_session_id, 0).unwrap().len(),
+            2
+        );
+        assert_eq!(
+            store
+                .events_after(fresh_closed.ra_session_id, 0)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

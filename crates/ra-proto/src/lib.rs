@@ -18,8 +18,9 @@ pub use mux::{
 pub use rpc::{
     AcpProtocolPreference, AgentCapabilitiesSummary, AgentInstallResult, AgentPreflightStatus,
     AttachMode, AttachmentRef, AttachmentRole, AuditAction, AuditEntry, AuthMode, AuthProbeResult,
-    BrokerEndpointInfo, BrokerLlmApi, BrokerProviderRequest, DaemonRequest, DaemonResponse,
-    DaemonStatusInfo, EphemeralAuthFile, EphemeralEnvVar, HostEnvStatus, RemoteFileMatch,
+    BrokerEndpointInfo, BrokerLlmApi, BrokerProviderRequest, CheckpointForkResult,
+    CheckpointRestoreResult, CheckpointSummary, DaemonRequest, DaemonResponse, DaemonStatusInfo,
+    EphemeralAuthFile, EphemeralEnvVar, HostEnvStatus, PruneReport, RemoteFileMatch,
     RemoteGitDiffSummary, RemoteGitFileDiff, RemotePortInfo, RpcEnvelope, RpcReply, SshBackendKind,
     WorkspaceInfo, WorktreeEntry, WorktreeSpec,
 };

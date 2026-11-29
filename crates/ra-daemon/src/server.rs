@@ -7,6 +7,7 @@ use crate::remote_exec::{
     RemotePtyManager, remote_fs_list, remote_fs_read, remote_fs_search, remote_fs_write,
 };
 use crate::session_mgr::SessionManager;
+use crate::snapshots::WorkspaceSnapshotter;
 use crate::store::SessionStore;
 use crate::supervisor::{inspect_host_env, probe_login_env};
 use crate::workspace::{inspect_git_diff, inspect_workspace, search_workspace_files};
@@ -132,11 +133,13 @@ pub async fn run_daemon_server_with_config(
     let attachments_dir = cfg
         .attachments_dir
         .unwrap_or_else(|| db_dir.join("attachments"));
+    let snapshots_dir = db_dir.join("snapshots");
     let worktrees_dir = cfg.worktrees_dir.unwrap_or_else(default_worktrees_dir);
 
     let audit = Arc::new(AuditLog::open(audit_path, host_id.clone(), actor_uid)?);
     let broker = Arc::new(BrokerManager::new());
     let attachments = Arc::new(AttachmentManager::new(attachments_dir));
+    let snapshots = Arc::new(WorkspaceSnapshotter::new(snapshots_dir));
     let worktrees = Arc::new(WorktreeManager::new(worktrees_dir));
     let remote_ptys = Arc::new(RemotePtyManager::new());
 
@@ -147,6 +150,7 @@ pub async fn run_daemon_server_with_config(
         probed_env,
         Arc::clone(&broker),
         Arc::clone(&attachments),
+        Arc::clone(&snapshots),
         Arc::clone(&audit),
         actor_uid,
     ));
@@ -1077,6 +1081,68 @@ async fn dispatch_request(
         DaemonRequest::SessionListPorts { session_id } => {
             let ports = ctx.mgr.list_listening_ports(session_id).await;
             Ok(DaemonResponse::ListeningPorts(ports))
+        }
+        DaemonRequest::CheckpointList { session_id } => {
+            let list = ctx.mgr.list_checkpoints(session_id)?;
+            Ok(DaemonResponse::CheckpointList(list))
+        }
+        DaemonRequest::CheckpointUndo { session_id } => {
+            let res = ctx.mgr.undo_last_turn(client_id, session_id).await?;
+            Ok(DaemonResponse::CheckpointRestored(res))
+        }
+        DaemonRequest::CheckpointRewind {
+            session_id,
+            turn_number,
+        } => {
+            let res = ctx
+                .mgr
+                .rewind_to_turn(client_id, session_id, turn_number)
+                .await?;
+            Ok(DaemonResponse::CheckpointRestored(res))
+        }
+        DaemonRequest::CheckpointDiff {
+            session_id,
+            turn_number,
+        } => {
+            let diff = ctx.mgr.diff_checkpoint(session_id, turn_number).await?;
+            Ok(DaemonResponse::WorkspaceGitDiffResult(diff))
+        }
+        DaemonRequest::CheckpointFork {
+            session_id,
+            turn_number,
+            name,
+            branch,
+        } => {
+            let forked = ctx
+                .mgr
+                .fork_checkpoint(
+                    client_id,
+                    session_id,
+                    turn_number,
+                    &ctx.worktrees,
+                    name,
+                    branch,
+                )
+                .await?;
+            Ok(DaemonResponse::CheckpointForked(forked))
+        }
+        DaemonRequest::SessionPrune {
+            max_age_days,
+            keep_latest,
+            max_events_per_session,
+            include_snapshots,
+        } => {
+            let report = ctx
+                .mgr
+                .prune_sessions(
+                    client_id,
+                    max_age_days,
+                    keep_latest,
+                    max_events_per_session,
+                    include_snapshots,
+                )
+                .await?;
+            Ok(DaemonResponse::PruneReport(report))
         }
     }
 }

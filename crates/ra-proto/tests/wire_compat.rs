@@ -633,3 +633,93 @@ fn phase1_zero_login_teleport_and_port_tunnel_wire_roundtrip_and_redaction() {
     let parsed_probe: AuthProbeResult = serde_json::from_str(legacy_probe).unwrap();
     assert!(!parsed_probe.login_optional);
 }
+
+#[test]
+fn phase2_checkpoint_and_prune_rpcs_roundtrip_over_mux_v3() {
+    use ra_proto::{CheckpointForkResult, CheckpointRestoreResult, CheckpointSummary, PruneReport};
+
+    let sid = Uuid::now_v7();
+    let cp = CheckpointSummary {
+        turn_number: 3,
+        commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+        timestamp_ms: 1_764_300_000_000,
+        prompt_preview: "refactor auth middleware".into(),
+        files_changed: 4,
+        added: 84,
+        removed: 12,
+        seq_anchor: 42,
+    };
+
+    let reqs = [
+        DaemonRequest::CheckpointList { session_id: sid },
+        DaemonRequest::CheckpointUndo { session_id: sid },
+        DaemonRequest::CheckpointRewind {
+            session_id: sid,
+            turn_number: 2,
+        },
+        DaemonRequest::CheckpointDiff {
+            session_id: sid,
+            turn_number: 2,
+        },
+        DaemonRequest::CheckpointFork {
+            session_id: sid,
+            turn_number: 2,
+            name: Some("alt-fix".into()),
+            branch: Some("ra/alt-fix".into()),
+        },
+        DaemonRequest::SessionPrune {
+            max_age_days: Some(30),
+            keep_latest: Some(20),
+            max_events_per_session: Some(5000),
+            include_snapshots: true,
+        },
+    ];
+    for (i, req) in reqs.into_iter().enumerate() {
+        let env = RpcEnvelope {
+            request_id: 500 + i as u64,
+            request: req.clone(),
+        };
+        let frame = MuxFrame::encode(0, FrameType::ControlRequest, &env).unwrap();
+        assert_eq!(frame.decode::<RpcEnvelope>().unwrap().request, req);
+    }
+
+    let resps = [
+        DaemonResponse::CheckpointList(vec![cp.clone()]),
+        DaemonResponse::CheckpointRestored(CheckpointRestoreResult {
+            turn_number: 3,
+            commit_sha: cp.commit_sha.clone(),
+            restored_files: 4,
+            removed_files: 1,
+            summary: "Restored turn 3".into(),
+        }),
+        DaemonResponse::CheckpointForked(CheckpointForkResult {
+            turn_number: 3,
+            commit_sha: cp.commit_sha.clone(),
+            worktree_path: "/srv/wt/alt-fix".into(),
+            branch: "ra/alt-fix".into(),
+        }),
+        DaemonResponse::PruneReport(PruneReport {
+            sessions_deleted: 5,
+            events_deleted: 1200,
+            snapshots_deleted: 4,
+            reclaimed_bytes: 2_048_000,
+        }),
+    ];
+    for (i, resp) in resps.into_iter().enumerate() {
+        let reply = RpcReply {
+            request_id: 600 + i as u64,
+            response: Ok(resp.clone()),
+        };
+        let frame = MuxFrame::encode(0, FrameType::ControlResponse, &reply).unwrap();
+        assert_eq!(frame.decode::<RpcReply>().unwrap().response.unwrap(), resp);
+    }
+
+    let ev = SequencedEvent {
+        session_id: sid,
+        seq: 42,
+        timestamp_ms: 1_764_300_000_000,
+        event: NormalizedSessionEvent::CheckpointCaptured { checkpoint: cp },
+    };
+    let frame = MuxFrame::encode(0, FrameType::SessionEvent, &ev).unwrap();
+    assert_eq!(frame.decode::<SequencedEvent>().unwrap(), ev);
+}

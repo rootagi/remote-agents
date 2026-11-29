@@ -117,6 +117,13 @@ pub enum BridgeIntent {
         remote_port: u16,
         local_port: Option<u16>,
     },
+    UndoLastTurn,
+    OpenRewindPicker,
+    RewindToTurn(u32),
+    ForkCheckpoint {
+        turn_number: u32,
+        name: Option<String>,
+    },
     SetConfigOption {
         config_id: String,
         value: String,
@@ -566,6 +573,13 @@ impl RemoteSessionWidget {
                 }
                 self.telemetry.listening_ports = ports;
             }
+            NormalizedSessionEvent::CheckpointCaptured { checkpoint } => {
+                self.push_info_notice(format!(
+                    "Checkpoint saved: Turn {} ({})",
+                    checkpoint.turn_number,
+                    &checkpoint.commit_sha[..checkpoint.commit_sha.len().min(7)],
+                ));
+            }
             NormalizedSessionEvent::ToolCallDiff { diffs, .. } => {
                 self.flush_active_stream();
                 self.flush_active_exec();
@@ -875,6 +889,9 @@ impl RemoteSessionWidget {
                 AppEvent::SelectMode(mode_id) => {
                     intents.push(BridgeIntent::SetMode(mode_id));
                 }
+                AppEvent::RewindToCheckpoint(turn_number) => {
+                    intents.push(BridgeIntent::RewindToTurn(turn_number));
+                }
                 _ => {}
             }
         }
@@ -1180,6 +1197,32 @@ impl RemoteSessionWidget {
                     self.telemetry.workspace
                 ));
             }
+            SlashCommand::Undo => {
+                intents.push(BridgeIntent::UndoLastTurn);
+            }
+            SlashCommand::Rewind => {
+                if let Some(turn) = args
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    intents.push(BridgeIntent::RewindToTurn(turn));
+                } else {
+                    intents.push(BridgeIntent::OpenRewindPicker);
+                }
+            }
+            SlashCommand::Fork => {
+                let mut parts = args.split_whitespace();
+                match parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                    Some(turn_number) => {
+                        let name = parts.next().map(str::to_string);
+                        intents.push(BridgeIntent::ForkCheckpoint { turn_number, name });
+                    }
+                    None => {
+                        self.push_info_notice("Usage: /fork <turn_number> [worktree-name]");
+                    }
+                }
+            }
             SlashCommand::Ports => {
                 intents.push(BridgeIntent::RequestListPorts);
             }
@@ -1438,6 +1481,51 @@ impl RemoteSessionWidget {
             title: Some("Select Session Mode".to_string()),
             subtitle: Some("↑/↓ navigate · Enter select · Esc cancel".to_string()),
             initial_selected_idx,
+            items,
+            ..SelectionViewParams::default()
+        };
+        self.list_picker = Some(ListSelectionView::new(
+            params,
+            self.app_event_tx.clone(),
+            self.keymap.list.clone(),
+        ));
+    }
+
+    pub fn open_rewind_picker(&mut self, checkpoints: Vec<ra_proto::CheckpointSummary>) {
+        if checkpoints.is_empty() {
+            self.push_info_notice("No checkpoints captured for this session yet.");
+            return;
+        }
+        let items: Vec<SelectionItem> = checkpoints
+            .into_iter()
+            .rev()
+            .map(|cp| {
+                let turn = cp.turn_number;
+                let short_sha = &cp.commit_sha[..cp.commit_sha.len().min(7)];
+                let stats = if cp.files_changed > 0 {
+                    format!(
+                        " · +{} -{} ({} files)",
+                        cp.added, cp.removed, cp.files_changed
+                    )
+                } else {
+                    String::new()
+                };
+                SelectionItem {
+                    name: format!("Turn {turn} [{short_sha}]{stats}"),
+                    description: Some(cp.prompt_preview),
+                    dismiss_on_select: true,
+                    actions: vec![Box::new(move |tx: &AppEventSender| {
+                        tx.send(AppEvent::RewindToCheckpoint(turn));
+                    })],
+                    ..SelectionItem::default()
+                }
+            })
+            .collect();
+        let params = SelectionViewParams {
+            title: Some("Rewind Workspace Checkpoint".to_string()),
+            subtitle: Some("↑/↓ navigate · Enter restore snapshot · Esc cancel".to_string()),
+            is_searchable: true,
+            search_placeholder: Some("Filter turns...".to_string()),
             items,
             ..SelectionViewParams::default()
         };

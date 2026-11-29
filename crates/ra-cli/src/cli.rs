@@ -157,12 +157,14 @@ pub enum Commands {
         #[arg(long)]
         host: Option<String>,
     },
-    /// List persistent sessions on a remote host
+    /// List or prune persistent sessions on a remote host
     Sessions {
         #[arg(long)]
         host: Option<String>,
         #[arg(long)]
         all: bool,
+        #[command(subcommand)]
+        action: Option<SessionsAction>,
     },
     /// Attach or resume an existing session by ID
     Attach {
@@ -375,6 +377,27 @@ pub struct RunArgs {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum SessionsAction {
+    /// Prune closed/old sessions, excess SQLite events, and orphan shadow-Git snapshot stores
+    Prune {
+        #[arg(long)]
+        host: Option<String>,
+        /// Delete inactive sessions older than N days
+        #[arg(long)]
+        older_than_days: Option<u32>,
+        /// Keep at most N newest inactive sessions
+        #[arg(long)]
+        keep: Option<usize>,
+        /// Trim event logs to the newest N events per session
+        #[arg(long)]
+        max_events: Option<usize>,
+        /// Keep shadow-Git snapshot directories on disk
+        #[arg(long)]
+        skip_snapshots: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum SessionAction {
     Stop {
         session_id: String,
@@ -385,6 +408,49 @@ pub enum SessionAction {
         session_id: String,
         #[arg(long)]
         host: Option<String>,
+    },
+    /// List shadow-Git time-travel checkpoints captured for a session
+    Checkpoints {
+        session_id: String,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Immediately undo the last turn by restoring the latest checkpoint
+    Undo {
+        session_id: String,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Rewind the remote workspace to a specific turn checkpoint
+    Rewind {
+        session_id: String,
+        turn: u32,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Fork a prior turn checkpoint into a fresh remote Git worktree
+    Fork {
+        session_id: String,
+        turn: u32,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Prune inactive sessions, excess SQLite events, and orphan snapshots
+    Prune {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        older_than_days: Option<u32>,
+        #[arg(long)]
+        keep: Option<usize>,
+        #[arg(long)]
+        max_events: Option<usize>,
+        #[arg(long)]
+        skip_snapshots: bool,
     },
 }
 

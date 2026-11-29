@@ -8,6 +8,7 @@ pub mod port_watch;
 pub mod remote_exec;
 pub mod server;
 pub mod session_mgr;
+pub mod snapshots;
 pub mod store;
 pub mod supervisor;
 pub mod workspace;

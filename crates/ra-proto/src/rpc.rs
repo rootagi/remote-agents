@@ -220,6 +220,9 @@ pub enum AuditAction {
     WorktreeRemove,
     AttachmentStage,
     IdentityProject,
+    CheckpointRestore,
+    CheckpointFork,
+    SessionPrune,
 }
 
 /// Append-only secret-free audit record persisted on the remote host (`0600`).
@@ -460,6 +463,86 @@ pub enum DaemonRequest {
         #[serde(default)]
         session_id: Option<Uuid>,
     },
+    /// List shadow-Git time-travel checkpoints captured for `session_id`.
+    CheckpointList {
+        session_id: Uuid,
+    },
+    /// Immediately undo the last turn by restoring the latest checkpoint for `session_id`.
+    CheckpointUndo {
+        session_id: Uuid,
+    },
+    /// Rewind the workspace for `session_id` to the exact snapshot captured before `turn_number`.
+    CheckpointRewind {
+        session_id: Uuid,
+        turn_number: u32,
+    },
+    /// Preview unified diff between the current workspace and checkpoint `turn_number`.
+    CheckpointDiff {
+        session_id: Uuid,
+        turn_number: u32,
+    },
+    /// Fork checkpoint `turn_number` into a fresh isolated remote Git worktree.
+    CheckpointFork {
+        session_id: Uuid,
+        turn_number: u32,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        branch: Option<String>,
+    },
+    /// Prune closed/old sessions, excess SQLite event logs, and orphan shadow-Git snapshot stores.
+    SessionPrune {
+        #[serde(default)]
+        max_age_days: Option<u32>,
+        #[serde(default)]
+        keep_latest: Option<usize>,
+        #[serde(default)]
+        max_events_per_session: Option<usize>,
+        #[serde(default)]
+        include_snapshots: bool,
+    },
+}
+
+/// Metadata for a shadow-Git workspace checkpoint captured before an agent turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointSummary {
+    pub turn_number: u32,
+    pub commit_sha: String,
+    pub timestamp_ms: i64,
+    pub prompt_preview: String,
+    pub files_changed: u32,
+    pub added: u32,
+    pub removed: u32,
+    #[serde(default)]
+    pub seq_anchor: u64,
+}
+
+/// Outcome of restoring a workspace to a prior checkpoint (`/undo` or `/rewind`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRestoreResult {
+    pub turn_number: u32,
+    pub commit_sha: String,
+    pub restored_files: u32,
+    pub removed_files: u32,
+    pub summary: String,
+}
+
+/// Outcome of forking a session checkpoint into a fresh remote Git worktree (`/fork`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointForkResult {
+    pub turn_number: u32,
+    pub commit_sha: String,
+    pub worktree_path: String,
+    pub branch: String,
+}
+
+/// Summary returned by `DaemonRequest::SessionPrune`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub sessions_deleted: usize,
+    pub events_deleted: usize,
+    pub snapshots_deleted: usize,
+    pub reclaimed_bytes: u64,
 }
 
 /// Fuzzy file match returned by `WorkspaceFileSearch` inside a remote workspace.
@@ -581,6 +664,10 @@ pub enum DaemonResponse {
         signal: Option<String>,
     },
     ListeningPorts(Vec<RemotePortInfo>),
+    CheckpointList(Vec<CheckpointSummary>),
+    CheckpointRestored(CheckpointRestoreResult),
+    CheckpointForked(CheckpointForkResult),
+    PruneReport(PruneReport),
 }
 
 /// Host and daemon health metadata returned on hello or status RPC.

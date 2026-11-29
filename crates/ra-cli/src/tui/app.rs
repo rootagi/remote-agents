@@ -353,7 +353,8 @@ impl TuiApp {
             | NormalizedSessionEvent::ToolCallDiff { .. }
             | NormalizedSessionEvent::ToolCallOutputDelta { .. }
             | NormalizedSessionEvent::IdentityBundleRefreshed { .. }
-            | NormalizedSessionEvent::ListeningPortsChanged { .. } => {}
+            | NormalizedSessionEvent::ListeningPortsChanged { .. }
+            | NormalizedSessionEvent::CheckpointCaptured { .. } => {}
         }
     }
 
