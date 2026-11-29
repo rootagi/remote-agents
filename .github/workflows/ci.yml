@@ -10,6 +10,10 @@ env:
   CARGO_TERM_COLOR: always
   REMOTE_AGENTS_SKIP_ENV_PROBE: "1"
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint-and-test:
     name: Format, Clippy & Workspace Tests (${{ matrix.label }})
@@ -53,7 +57,7 @@ jobs:
           fi
 
       - name: Compile benchmarks
-        run: cargo bench --workspace --no-run
+        run: cargo bench -p ra-proto -p ra-daemon --no-run
 
   docker-e2e:
     name: Docker OpenSSH & Bastion E2E Harness

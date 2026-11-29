@@ -128,6 +128,12 @@ Host target-via-bastion
 EOF
 chmod 600 "$HOME/.ssh/config"
 
+cat > "$TMP_DIR/ssh-wrap.sh" <<EOF
+#!/usr/bin/env bash
+exec ssh -F "$HOME/.ssh/config" "\$@"
+EOF
+chmod 755 "$TMP_DIR/ssh-wrap.sh"
+
 cat > "$TMP_DIR/config.toml" <<EOF
 version = 1
 
@@ -137,6 +143,7 @@ permission_mode = "ask"
 protocol_preference = "auto"
 
 [ssh]
+binary = "$TMP_DIR/ssh-wrap.sh"
 strict_host_key_checking = "accept-new"
 
 [agents.custom-bastion]
