@@ -32,7 +32,8 @@ pub struct AcpBridgeParams {
 ///
 /// Stdout is strictly reserved for newline-delimited JSON-RPC 2.0 messages; all logs go to stderr.
 pub async fn run_acp_stdio_bridge(cfg: &AppConfig, params: AcpBridgeParams) -> anyhow::Result<()> {
-    let agent = resolve_agent(cfg, &params.agent_name);
+    let agent = resolve_agent(&params.agent_name, &cfg.agents)
+        .ok_or_else(|| anyhow::anyhow!("unknown agent `{}`", params.agent_name))?;
     let (client, _bridge) =
         connect_host_daemon(cfg, &params.host_alias, params.batch, params.ssh_backend).await?;
     let client = Arc::new(client);

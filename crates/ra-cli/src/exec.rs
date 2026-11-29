@@ -73,7 +73,8 @@ pub struct ExecSummary {
 pub async fn run_headless_exec(cfg: &AppConfig, params: ExecRunParams) -> anyhow::Result<()> {
     let started = Instant::now();
     let prompt_text = resolve_exec_prompt(params.prompt.as_deref())?;
-    let agent = resolve_agent(cfg, &params.agent_name);
+    let agent = resolve_agent(&params.agent_name, &cfg.agents)
+        .ok_or_else(|| anyhow::anyhow!("unknown agent `{}`", params.agent_name))?;
 
     let (client, _bridge) =
         connect_host_daemon(cfg, &params.host_alias, params.batch, params.ssh_backend).await?;
