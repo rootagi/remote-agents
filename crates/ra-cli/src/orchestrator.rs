@@ -1527,6 +1527,9 @@ fn enrich_auth_error(
         AuthMode::LocalBroker => format!(
             "Remote `{agent_id}` on `{host_alias}` rejected credentials under Model B (`local-broker`).\nVerify your local keyring entry (`remote-agents secret status`) or run `remote-agents auth login {agent_id} {host_alias}`."
         ),
+        AuthMode::LocalIdentity => format!(
+            "Remote `{agent_id}` on `{host_alias}` rejected projected local credentials (`local-identity`).\nSign into `{agent_id}` locally on your main machine, or run `remote-agents auth login {agent_id} {host_alias}`."
+        ),
     };
     anyhow::anyhow!("{base}\n\n{hint}")
 }

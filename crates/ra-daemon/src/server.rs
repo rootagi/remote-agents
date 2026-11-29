@@ -807,6 +807,22 @@ async fn dispatch_request(
                 Ok(DaemonResponse::SessionConfigOptions { options })
             }
         }
+        DaemonRequest::IdentityProject { .. }
+        | DaemonRequest::IdentityCleanup { .. }
+        | DaemonRequest::RemoteFsRead { .. }
+        | DaemonRequest::RemoteFsWrite { .. }
+        | DaemonRequest::RemoteFsList { .. }
+        | DaemonRequest::RemoteFsSearch { .. }
+        | DaemonRequest::RemotePtySpawn { .. }
+        | DaemonRequest::RemotePtyOutput { .. }
+        | DaemonRequest::RemotePtyWait { .. }
+        | DaemonRequest::RemotePtyResize { .. }
+        | DaemonRequest::RemotePtyKill { .. }
+        | DaemonRequest::RemotePtyRelease { .. }
+        | DaemonRequest::SessionListPorts { .. } => Err(WireError::new(
+            ra_proto::WireErrorCode::Internal,
+            "RPC handler not yet wired on this daemon build",
+        )),
     }
 }
 

@@ -381,6 +381,7 @@ fn every_daemon_response_variant_and_audit_action_roundtrips_via_postcard_and_js
             login_hint: "claude login".into(),
             login_command: Some(vec!["claude".into(), "login".into()]),
             needs_tty: true,
+            login_optional: false,
         }),
         DaemonResponse::AuthLoggedOut {
             agent_id: "claude".into(),

@@ -351,7 +351,9 @@ impl TuiApp {
             | NormalizedSessionEvent::ConfigOptionsUpdated { .. }
             | NormalizedSessionEvent::UsageUpdated { .. }
             | NormalizedSessionEvent::ToolCallDiff { .. }
-            | NormalizedSessionEvent::ToolCallOutputDelta { .. } => {}
+            | NormalizedSessionEvent::ToolCallOutputDelta { .. }
+            | NormalizedSessionEvent::IdentityBundleRefreshed { .. }
+            | NormalizedSessionEvent::ListeningPortsChanged { .. } => {}
         }
     }
 

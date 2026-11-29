@@ -57,6 +57,12 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 .fg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
         ),
+        AuthMode::LocalIdentity => Span::styled(
+            " [Local Identity RAM] ",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
     };
 
     let link_span = if app.ssh_connected {

@@ -161,6 +161,13 @@ pub fn render_event(ev: &SequencedEvent, json_mode: bool) {
             print!("{}", sanitize_terminal_text(text));
             let _ = std::io::stdout().flush();
         }
+        NormalizedSessionEvent::IdentityBundleRefreshed { .. } => {}
+        NormalizedSessionEvent::ListeningPortsChanged { ports } => {
+            if !ports.is_empty() {
+                let list: Vec<String> = ports.iter().map(|p| format!(":{}", p.port)).collect();
+                eprintln!("[ports] remote listening: {}", list.join(", "));
+            }
+        }
     }
 }
 

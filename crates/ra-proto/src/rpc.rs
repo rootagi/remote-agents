@@ -49,6 +49,9 @@ pub enum AuthMode {
     RemoteStorage,
     /// Model B: real API keys stay in the local OS keyring and requests tunnel over `BrokerHttp`.
     LocalBroker,
+    /// Model C: main computer's existing CLI credentials projected into remote RAM (`tmpfs`, `0600`)
+    /// with bidirectional refresh-token sync and zero-trace cleanup.
+    LocalIdentity,
 }
 
 impl std::fmt::Display for AuthMode {
@@ -56,6 +59,7 @@ impl std::fmt::Display for AuthMode {
         match self {
             Self::RemoteStorage => f.write_str("remote-storage"),
             Self::LocalBroker => f.write_str("local-broker"),
+            Self::LocalIdentity => f.write_str("local-identity"),
         }
     }
 }
@@ -152,6 +156,53 @@ pub struct AttachmentRef {
     pub filename: String,
 }
 
+/// Single credential file projected into remote kernel RAM (`tmpfs`, `0600`).
+/// Secret bytes are redacted from `Debug` output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EphemeralAuthFile {
+    /// Relative path inside the session's isolated ephemeral config directory (e.g. `auth.json`).
+    pub relative_path: String,
+    /// Raw credential file bytes (zeroized/unlinked on session stop).
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for EphemeralAuthFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralAuthFile")
+            .field("relative_path", &self.relative_path)
+            .field("bytes", &format!("[REDACTED {} bytes]", self.bytes.len()))
+            .finish()
+    }
+}
+
+/// Secret environment variable projected into an ephemeral remote agent process.
+/// Secret value is redacted from `Debug` output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EphemeralEnvVar {
+    pub key: String,
+    pub value: String,
+}
+
+impl std::fmt::Debug for EphemeralEnvVar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralEnvVar")
+            .field("key", &self.key)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Listening TCP port discovered inside a remote session's process tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePortInfo {
+    pub port: u16,
+    pub address: String,
+    #[serde(default)]
+    pub process_name: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+}
+
 /// Structured audit event category written to `audit.jsonl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -168,6 +219,7 @@ pub enum AuditAction {
     WorktreeCreate,
     WorktreeRemove,
     AttachmentStage,
+    IdentityProject,
 }
 
 /// Append-only secret-free audit record persisted on the remote host (`0600`).
@@ -321,6 +373,93 @@ pub enum DaemonRequest {
         session_id: Uuid,
         mode_id: String,
     },
+    /// Project main computer's local credentials into remote RAM (`tmpfs`, `0600`) for `session_id`.
+    IdentityProject {
+        session_id: Uuid,
+        agent_id: String,
+        files: Vec<EphemeralAuthFile>,
+        env: Vec<EphemeralEnvVar>,
+        #[serde(default)]
+        allow_disk_fallback: bool,
+    },
+    /// Zeroize and remove ephemeral credentials projected for `session_id`.
+    IdentityCleanup {
+        session_id: Uuid,
+    },
+    /// Read a UTF-8/binary file inside a remote workspace (used by `--teleport` ACP `fs/read_text_file`).
+    RemoteFsRead {
+        workspace: String,
+        path: String,
+        #[serde(default)]
+        offset: Option<u64>,
+        #[serde(default)]
+        limit: Option<u64>,
+        #[serde(default)]
+        additional_directories: Vec<String>,
+        #[serde(default)]
+        allow_outside: bool,
+    },
+    /// Atomically write a file inside a remote workspace (used by `--teleport` ACP `fs/write_text_file`).
+    RemoteFsWrite {
+        workspace: String,
+        path: String,
+        bytes: Vec<u8>,
+        #[serde(default)]
+        create_dirs: bool,
+        #[serde(default)]
+        additional_directories: Vec<String>,
+    },
+    /// List entries inside a remote workspace directory (used by `--teleport` MCP bridge).
+    RemoteFsList {
+        workspace: String,
+        path: String,
+        #[serde(default)]
+        max_entries: usize,
+    },
+    /// Search files inside a remote workspace path without requiring a daemon session.
+    RemoteFsSearch {
+        workspace: String,
+        query: String,
+        limit: usize,
+    },
+    /// Spawn a remote PTY process inside `cwd` for `--teleport` ACP `terminal/create`.
+    RemotePtySpawn {
+        cwd: String,
+        command: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        cols: u16,
+        rows: u16,
+    },
+    /// Poll buffered output and current exit status for a `--teleport` remote PTY.
+    RemotePtyOutput {
+        pty_id: Uuid,
+    },
+    /// Wait for a `--teleport` remote PTY to exit (optionally bounded by `timeout_ms`).
+    RemotePtyWait {
+        pty_id: Uuid,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    /// Resize a `--teleport` remote PTY window.
+    RemotePtyResize {
+        pty_id: Uuid,
+        cols: u16,
+        rows: u16,
+    },
+    /// Terminate a `--teleport` remote PTY process group.
+    RemotePtyKill {
+        pty_id: Uuid,
+    },
+    /// Release and clean up a `--teleport` remote PTY handle.
+    RemotePtyRelease {
+        pty_id: Uuid,
+    },
+    /// Query currently listening localhost TCP ports owned by a session's process tree (or daemon user).
+    SessionListPorts {
+        #[serde(default)]
+        session_id: Option<Uuid>,
+    },
 }
 
 /// Fuzzy file match returned by `WorkspaceFileSearch` inside a remote workspace.
@@ -417,6 +556,31 @@ pub enum DaemonResponse {
         options: Vec<SessionConfigOptionSummary>,
     },
     Ack,
+    IdentityProjected {
+        runtime_dir: String,
+        backed_by_tmpfs: bool,
+    },
+    RemoteFsContent {
+        bytes: Vec<u8>,
+        truncated: bool,
+    },
+    RemoteFsEntries {
+        entries: Vec<String>,
+    },
+    RemotePtySpawned {
+        pty_id: Uuid,
+    },
+    RemotePtyOutputResult {
+        output: String,
+        truncated: bool,
+        exit_code: Option<i32>,
+        signal: Option<String>,
+    },
+    RemotePtyExit {
+        exit_code: Option<i32>,
+        signal: Option<String>,
+    },
+    ListeningPorts(Vec<RemotePortInfo>),
 }
 
 /// Host and daemon health metadata returned on hello or status RPC.
@@ -494,6 +658,9 @@ pub struct AuthProbeResult {
     pub login_hint: String,
     pub login_command: Option<Vec<String>>,
     pub needs_tty: bool,
+    /// True when the agent can operate without prior sign-in (e.g. OpenCode free/local models).
+    #[serde(default)]
+    pub login_optional: bool,
 }
 
 /// Normalized ACP capabilities probed from `initialize`.

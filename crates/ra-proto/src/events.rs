@@ -1,3 +1,4 @@
+use crate::rpc::{EphemeralAuthFile, RemotePortInfo};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -276,5 +277,15 @@ pub enum NormalizedSessionEvent {
     ToolCallOutputDelta {
         tool_call_id: String,
         text: String,
+    },
+    /// Live-only (`seq = 0`, never persisted to SQLite): rotated OAuth credentials from remote `tmpfs`
+    /// synced back to the main computer so single-use refresh tokens stay valid locally.
+    IdentityBundleRefreshed {
+        agent_id: String,
+        files: Vec<EphemeralAuthFile>,
+    },
+    /// Live-only (`seq = 0`): listening localhost ports detected inside the remote session's process tree.
+    ListeningPortsChanged {
+        ports: Vec<RemotePortInfo>,
     },
 }

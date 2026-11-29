@@ -467,3 +467,169 @@ fn config_options_modes_extended_usage_and_daemon_sha256_roundtrip_and_compat() 
         }
     ));
 }
+
+#[test]
+fn phase1_zero_login_teleport_and_port_tunnel_wire_roundtrip_and_redaction() {
+    use ra_proto::{AuthProbeResult, EphemeralAuthFile, EphemeralEnvVar, RemotePortInfo};
+
+    let sid = Uuid::now_v7();
+    let pty_id = Uuid::new_v4();
+
+    // Redacted Debug guarantees secret bytes never appear in logs
+    let auth_file = EphemeralAuthFile {
+        relative_path: "auth.json".into(),
+        bytes: b"{\"refresh_token\":\"super-secret-oauth-token\"}".to_vec(),
+    };
+    let dbg_file = format!("{auth_file:?}");
+    assert!(!dbg_file.contains("super-secret-oauth-token"));
+    assert!(dbg_file.contains("REDACTED"));
+
+    let env_var = EphemeralEnvVar {
+        key: "ANTHROPIC_API_KEY".into(),
+        value: "sk-ant-secret-123".into(),
+    };
+    let dbg_env = format!("{env_var:?}");
+    assert!(!dbg_env.contains("sk-ant-secret-123"));
+    assert!(dbg_env.contains("REDACTED"));
+
+    assert_eq!(AuthMode::LocalIdentity.to_string(), "local-identity");
+
+    // New StreamOpenMeta variants roundtrip via postcard
+    for meta in [
+        StreamOpenMeta::TcpTunnel {
+            session_id: Some(sid),
+            remote_port: 3000,
+        },
+        StreamOpenMeta::RemotePty { pty_id },
+    ] {
+        let f = MuxFrame::encode(3, FrameType::StreamOpen, &meta).unwrap();
+        assert_eq!(f.decode::<StreamOpenMeta>().unwrap(), meta);
+    }
+
+    // New DaemonRequest variants roundtrip via postcard
+    let reqs = [
+        DaemonRequest::IdentityProject {
+            session_id: sid,
+            agent_id: "codex".into(),
+            files: vec![auth_file.clone()],
+            env: vec![env_var],
+            allow_disk_fallback: false,
+        },
+        DaemonRequest::IdentityCleanup { session_id: sid },
+        DaemonRequest::RemoteFsRead {
+            workspace: "/srv/app".into(),
+            path: "src/main.rs".into(),
+            offset: Some(0),
+            limit: Some(4096),
+            additional_directories: vec![],
+            allow_outside: false,
+        },
+        DaemonRequest::RemoteFsWrite {
+            workspace: "/srv/app".into(),
+            path: "src/lib.rs".into(),
+            bytes: b"pub fn hi() {}\n".to_vec(),
+            create_dirs: true,
+            additional_directories: vec![],
+        },
+        DaemonRequest::RemotePtySpawn {
+            cwd: "/srv/app".into(),
+            command: "cargo".into(),
+            args: vec!["test".into()],
+            env: vec![("RUST_LOG".into(), "info".into())],
+            cols: 120,
+            rows: 40,
+        },
+        DaemonRequest::RemotePtyOutput { pty_id },
+        DaemonRequest::RemotePtyWait {
+            pty_id,
+            timeout_ms: Some(5000),
+        },
+        DaemonRequest::RemotePtyResize {
+            pty_id,
+            cols: 80,
+            rows: 24,
+        },
+        DaemonRequest::RemotePtyKill { pty_id },
+        DaemonRequest::RemotePtyRelease { pty_id },
+        DaemonRequest::SessionListPorts {
+            session_id: Some(sid),
+        },
+    ];
+    for (i, req) in reqs.into_iter().enumerate() {
+        let env = RpcEnvelope {
+            request_id: 200 + i as u64,
+            request: req.clone(),
+        };
+        let f = MuxFrame::encode(0, FrameType::ControlRequest, &env).unwrap();
+        assert_eq!(f.decode::<RpcEnvelope>().unwrap().request, req);
+    }
+
+    // New DaemonResponse variants + live events roundtrip via postcard
+    let port = RemotePortInfo {
+        port: 3000,
+        address: "127.0.0.1".into(),
+        process_name: Some("node".into()),
+        pid: Some(4242),
+    };
+    let resps = [
+        DaemonResponse::IdentityProjected {
+            runtime_dir: "/run/user/1000/remote-agents/ephemeral-auth/s1".into(),
+            backed_by_tmpfs: true,
+        },
+        DaemonResponse::RemoteFsContent {
+            bytes: b"fn main() {}".to_vec(),
+            truncated: false,
+        },
+        DaemonResponse::RemotePtySpawned { pty_id },
+        DaemonResponse::RemotePtyOutputResult {
+            output: "ok\n".into(),
+            truncated: false,
+            exit_code: Some(0),
+            signal: None,
+        },
+        DaemonResponse::RemotePtyExit {
+            exit_code: Some(0),
+            signal: None,
+        },
+        DaemonResponse::ListeningPorts(vec![port.clone()]),
+    ];
+    for (i, resp) in resps.into_iter().enumerate() {
+        let reply = RpcReply {
+            request_id: 300 + i as u64,
+            response: Ok(resp.clone()),
+        };
+        let f = MuxFrame::encode(0, FrameType::ControlResponse, &reply).unwrap();
+        assert_eq!(f.decode::<RpcReply>().unwrap().response.unwrap(), resp);
+    }
+
+    let live_events = [
+        NormalizedSessionEvent::IdentityBundleRefreshed {
+            agent_id: "codex".into(),
+            files: vec![auth_file],
+        },
+        NormalizedSessionEvent::ListeningPortsChanged { ports: vec![port] },
+    ];
+    for ev in live_events {
+        let se = SequencedEvent {
+            session_id: sid,
+            seq: 0,
+            timestamp_ms: 999,
+            event: ev,
+        };
+        let f = MuxFrame::encode(0, FrameType::SessionEvent, &se).unwrap();
+        assert_eq!(f.decode::<SequencedEvent>().unwrap(), se);
+    }
+
+    // Legacy AuthProbeResult JSON without `login_optional` defaults to false
+    let legacy_probe = r#"{
+        "agent_id": "codex",
+        "authenticated": false,
+        "summary": "missing",
+        "methods": [],
+        "login_hint": "codex login",
+        "login_command": ["codex", "login"],
+        "needs_tty": true
+    }"#;
+    let parsed_probe: AuthProbeResult = serde_json::from_str(legacy_probe).unwrap();
+    assert!(!parsed_probe.login_optional);
+}

@@ -216,6 +216,12 @@ impl RemoteTelemetry {
                     .fg(Color::Magenta)
                     .add_modifier(Modifier::BOLD),
             ),
+            AuthMode::LocalIdentity => Span::styled(
+                " Local Identity [RAM] ",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
         };
 
         let link_span = if self.ssh_connected {

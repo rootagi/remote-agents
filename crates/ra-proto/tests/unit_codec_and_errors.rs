@@ -555,6 +555,7 @@ fn all_daemon_response_and_event_variants_round_trip() {
             login_hint: "claude auth login".into(),
             login_command: Some(vec!["claude".into(), "auth".into(), "login".into()]),
             needs_tty: true,
+            login_optional: false,
         }),
         DaemonResponse::AuthLoggedOut {
             agent_id: "claude".into(),

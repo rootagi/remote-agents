@@ -19,7 +19,8 @@ pub use rpc::{
     AcpProtocolPreference, AgentCapabilitiesSummary, AgentInstallResult, AgentPreflightStatus,
     AttachMode, AttachmentRef, AttachmentRole, AuditAction, AuditEntry, AuthMode, AuthProbeResult,
     BrokerEndpointInfo, BrokerLlmApi, BrokerProviderRequest, DaemonRequest, DaemonResponse,
-    DaemonStatusInfo, HostEnvStatus, RemoteFileMatch, RemoteGitDiffSummary, RemoteGitFileDiff,
-    RpcEnvelope, RpcReply, SshBackendKind, WorkspaceInfo, WorktreeEntry, WorktreeSpec,
+    DaemonStatusInfo, EphemeralAuthFile, EphemeralEnvVar, HostEnvStatus, RemoteFileMatch,
+    RemoteGitDiffSummary, RemoteGitFileDiff, RemotePortInfo, RpcEnvelope, RpcReply, SshBackendKind,
+    WorkspaceInfo, WorktreeEntry, WorktreeSpec,
 };
 pub use sanitize::sanitize_terminal_text;

@@ -63,11 +63,14 @@ pub async fn probe_auth_status(
         }
     }
 
+    let login_optional = agent_id == "opencode";
     let authenticated = !present_env.is_empty() || !present_files.is_empty();
     let summary = if !present_env.is_empty() {
         format!("authenticated via env ({})", present_env.join(", "))
     } else if !present_files.is_empty() {
         format!("credentials found ({})", present_files.join(", "))
+    } else if login_optional {
+        "login optional (free/local models work without sign-in)".to_string()
     } else {
         "not authenticated (no allowlisted env key or credential file found)".to_string()
     };
@@ -80,6 +83,7 @@ pub async fn probe_auth_status(
         login_hint,
         login_command,
         needs_tty: true,
+        login_optional,
     }
 }
 

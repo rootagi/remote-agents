@@ -100,6 +100,15 @@ pub enum StreamOpenMeta {
         mime_type: String,
         size_bytes: u64,
     },
+    /// Client -> Daemon: TCP port tunnel to remote `127.0.0.1:<remote_port>` over an odd `channel_id`
+    /// (works even when `sshd_config` sets `AllowTcpForwarding no`).
+    TcpTunnel {
+        session_id: Option<Uuid>,
+        remote_port: u16,
+    },
+    /// Client -> Daemon: interactive remote PTY I/O stream for `--teleport` terminal execution
+    /// over an odd `channel_id`.
+    RemotePty { pty_id: Uuid },
 }
 
 /// Binary framed message multiplexed over one SSH stdio or Unix domain socket stream.

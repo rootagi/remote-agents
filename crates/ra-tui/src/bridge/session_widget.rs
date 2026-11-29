@@ -533,6 +533,8 @@ impl RemoteSessionWidget {
                     self.live_tail_revision = self.live_tail_revision.wrapping_add(1);
                 }
             }
+            NormalizedSessionEvent::IdentityBundleRefreshed { .. } => {}
+            NormalizedSessionEvent::ListeningPortsChanged { .. } => {}
             NormalizedSessionEvent::ToolCallDiff { diffs, .. } => {
                 self.flush_active_stream();
                 self.flush_active_exec();
