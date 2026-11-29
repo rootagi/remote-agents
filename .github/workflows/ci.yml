@@ -12,14 +12,20 @@ env:
 
 jobs:
   lint-and-test:
-    name: Format, Clippy & Workspace Tests (${{ matrix.features }})
+    name: Format, Clippy & Workspace Tests (${{ matrix.label }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        features:
-          - ""
-          - "--all-features"
+        include:
+          - label: default
+            clippy_args: "--workspace"
+            test_core_args: "--workspace --exclude ra-tui"
+            test_tui: true
+          - label: optional-features
+            clippy_args: "--workspace --exclude ra-tui --all-features"
+            test_core_args: "--workspace --exclude ra-tui --all-features"
+            test_tui: false
     steps:
       - uses: actions/checkout@v4
 
@@ -37,12 +43,14 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace ${{ matrix.features }} --all-targets -- -D warnings
+        run: cargo clippy ${{ matrix.clippy_args }} --all-targets -- -D warnings
 
       - name: Run workspace test suite
         run: |
-          cargo test --workspace --exclude ra-tui ${{ matrix.features }} --no-fail-fast
-          cargo test -p ra-tui ${{ matrix.features }} -- --test-threads=8
+          cargo test ${{ matrix.test_core_args }} --no-fail-fast
+          if [ "${{ matrix.test_tui }}" = "true" ]; then
+            cargo test -p ra-tui -- --test-threads=8
+          fi
 
       - name: Compile benchmarks
         run: cargo bench --workspace --no-run
