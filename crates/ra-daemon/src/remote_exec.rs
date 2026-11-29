@@ -278,6 +278,7 @@ impl RemotePtyManager {
     }
 
     /// Spawn a remote command in `cwd` (using a real PTY when available on Unix, falling back to pipes).
+    #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         &self,
         cwd: String,
