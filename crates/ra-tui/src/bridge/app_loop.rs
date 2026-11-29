@@ -24,6 +24,8 @@ use uuid::Uuid;
 use crate::clipboard_copy::CopyFormat;
 use crate::clipboard_copy::CopyStatus;
 use crate::clipboard_paste;
+use crate::codex_config::types::NotificationMethod;
+use crate::notifications::detect_backend;
 use crate::remote_header::RemoteTelemetry;
 use crate::tui;
 use crate::tui::SelectionCopy;
@@ -70,6 +72,17 @@ pub trait RemoteTuiTransport: Send {
 
     /// Render configured SSH hosts summary lines for `/hosts`.
     fn format_hosts_lines(&mut self) -> Vec<Line<'static>>;
+
+    /// Open a Mux v3 TCP port tunnel `127.0.0.1:<local_port>` -> remote `127.0.0.1:<remote_port>`,
+    /// returning the bound local port.
+    fn open_port_tunnel(
+        &mut self,
+        _session_id: Uuid,
+        _remote_port: u16,
+        _local_port: Option<u16>,
+    ) -> BoxFuture<'_, Result<u16>> {
+        Box::pin(async { anyhow::bail!("port tunneling is unavailable on this transport") })
+    }
 }
 
 /// Configuration for launching `run_remote_tui`.
@@ -80,6 +93,7 @@ pub struct RemoteTuiConfig {
     pub initial_attachments: Vec<String>,
     pub animations_enabled: bool,
     pub inline_mode: bool,
+    pub auto_forward_ports: bool,
 }
 
 /// Run the Codex-caliber inline-viewport remote TUI until `/detach`, `/quit`, or `Ctrl+D`.
@@ -123,7 +137,14 @@ pub async fn run_remote_tui<T: RemoteTuiTransport>(
         startup_intents.push(BridgeIntent::SubmitPrompt(prompt));
     }
 
-    let result = run_loop(&mut tui, &mut widget, &mut transport, startup_intents).await;
+    let result = run_loop(
+        &mut tui,
+        &mut widget,
+        &mut transport,
+        startup_intents,
+        config.auto_forward_ports,
+    )
+    .await;
 
     let _ = tui.leave_alt_screen();
     let _ = tui::restore_after_exit();
@@ -163,6 +184,7 @@ async fn run_loop<T: RemoteTuiTransport>(
     widget: &mut RemoteSessionWidget,
     transport: &mut T,
     startup_intents: Vec<BridgeIntent>,
+    auto_forward_ports: bool,
 ) -> Result<()> {
     let mut events = tui.event_stream();
     let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
@@ -171,6 +193,8 @@ async fn run_loop<T: RemoteTuiTransport>(
     let mut was_alt_screen = tui.is_owned_screen();
     let mut reconnect_attempt: u32 = 0;
     let mut clip_state = ClipboardLoopState::new();
+    let mut terminal_focused = true;
+    let mut notifier = detect_backend(NotificationMethod::Auto);
 
     draw_frame(tui, widget, &mut was_alt_screen)?;
 
@@ -195,10 +219,15 @@ async fn run_loop<T: RemoteTuiTransport>(
                         widget.set_viewport_width(size.width);
                         Vec::new()
                     }
-                    TuiEvent::Draw
-                    | TuiEvent::Resume
-                    | TuiEvent::FocusGained
-                    | TuiEvent::FocusLost => Vec::new(),
+                    TuiEvent::Draw | TuiEvent::Resume => Vec::new(),
+                    TuiEvent::FocusGained => {
+                        terminal_focused = true;
+                        Vec::new()
+                    }
+                    TuiEvent::FocusLost => {
+                        terminal_focused = false;
+                        Vec::new()
+                    }
                 };
                 for intent in intents {
                     if execute_intent(tui, widget, transport, &mut clip_state, intent).await? {
@@ -216,7 +245,55 @@ async fn run_loop<T: RemoteTuiTransport>(
                         if !widget.telemetry.ssh_connected {
                             widget.set_connected();
                         }
-                        let intents = widget.apply_session_event(seq_ev.seq, seq_ev.event);
+                        if !terminal_focused {
+                            match &seq_ev.event {
+                                ra_proto::NormalizedSessionEvent::TurnCompleted { stop_reason } => {
+                                    let _ = notifier.notify(&format!(
+                                        "[{}] {} turn completed ({stop_reason})",
+                                        widget.telemetry.host_alias, widget.telemetry.agent_id
+                                    ));
+                                }
+                                ra_proto::NormalizedSessionEvent::PermissionRequested {
+                                    title,
+                                    ..
+                                } => {
+                                    let _ = notifier.notify(&format!(
+                                        "[{}] {} approval needed: {title}",
+                                        widget.telemetry.host_alias, widget.telemetry.agent_id
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        let auto_tunnel_ports: Vec<u16> = if auto_forward_ports {
+                            if let ra_proto::NormalizedSessionEvent::ListeningPortsChanged {
+                                ref ports,
+                            } = seq_ev.event
+                            {
+                                ports
+                                    .iter()
+                                    .map(|p| p.port)
+                                    .filter(|p| {
+                                        !widget
+                                            .telemetry
+                                            .forwarded_ports
+                                            .iter()
+                                            .any(|(r, _)| r == p)
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        let mut intents = widget.apply_session_event(seq_ev.seq, seq_ev.event);
+                        for remote_port in auto_tunnel_ports {
+                            intents.push(BridgeIntent::OpenPortTunnel {
+                                remote_port,
+                                local_port: None,
+                            });
+                        }
                         for intent in intents {
                             if execute_intent(tui, widget, transport, &mut clip_state, intent).await? {
                                 return Ok(());
@@ -345,6 +422,18 @@ async fn execute_intent<T: RemoteTuiTransport>(
                 .await
             {
                 widget.push_error_notice(format!("Failed to send prompt: {err}"));
+            }
+        }
+        BridgeIntent::SubmitPromptWithAttachments { text, attachments } => {
+            if let Err(err) = transport
+                .send_request(DaemonRequest::SessionSendPromptWithAttachments {
+                    session_id,
+                    text,
+                    attachments,
+                })
+                .await
+            {
+                widget.push_error_notice(format!("Failed to send prompt with attachments: {err}"));
             }
         }
         BridgeIntent::CancelTurn => {
@@ -532,6 +621,90 @@ async fn execute_intent<T: RemoteTuiTransport>(
             let lines = transport.format_hosts_lines();
             widget.open_hosts_overlay(lines);
         }
+        BridgeIntent::RequestListPorts => {
+            match transport
+                .send_request(DaemonRequest::SessionListPorts {
+                    session_id: Some(session_id),
+                })
+                .await
+            {
+                Ok(DaemonResponse::ListeningPorts(ports)) => {
+                    widget.telemetry.listening_ports = ports.clone();
+                    if ports.is_empty() && widget.telemetry.forwarded_ports.is_empty() {
+                        widget.push_info_notice(
+                            "No remote listening ports detected for this session yet. Use `/open <port>` to tunnel any localhost port.",
+                        );
+                    } else {
+                        let listed: Vec<String> = ports
+                            .iter()
+                            .map(|p| {
+                                let proc_name = p
+                                    .process_name
+                                    .as_deref()
+                                    .map(|n| format!(" ({n})"))
+                                    .unwrap_or_default();
+                                format!("{}:{}{proc_name}", p.address, p.port)
+                            })
+                            .collect();
+                        let fwds: Vec<String> = widget
+                            .telemetry
+                            .forwarded_ports
+                            .iter()
+                            .map(|(r, l)| format!("http://127.0.0.1:{l} -> :{r}"))
+                            .collect();
+                        widget.push_info_notice(format!(
+                            "Remote ports: [{}] | Active Mux tunnels: [{}]",
+                            if listed.is_empty() {
+                                "none".to_string()
+                            } else {
+                                listed.join(", ")
+                            },
+                            if fwds.is_empty() {
+                                "none".to_string()
+                            } else {
+                                fwds.join(", ")
+                            }
+                        ));
+                    }
+                }
+                Err(err) => {
+                    widget.push_error_notice(format!("Port query failed: {err}"));
+                }
+                Ok(_) => {}
+            }
+        }
+        BridgeIntent::OpenPortTunnel {
+            remote_port,
+            local_port,
+        } => {
+            match transport
+                .open_port_tunnel(session_id, remote_port, local_port)
+                .await
+            {
+                Ok(bound_local) => {
+                    if !widget
+                        .telemetry
+                        .forwarded_ports
+                        .iter()
+                        .any(|(r, l)| *r == remote_port && *l == bound_local)
+                    {
+                        widget
+                            .telemetry
+                            .forwarded_ports
+                            .push((remote_port, bound_local));
+                    }
+                    widget.push_info_notice(format!(
+                        "Tunnel ready: http://127.0.0.1:{bound_local} -> {}:127.0.0.1:{remote_port} (over Mux v3)",
+                        widget.telemetry.host_alias
+                    ));
+                }
+                Err(err) => {
+                    widget.push_error_notice(format!(
+                        "Failed opening Mux v3 tunnel for port {remote_port}: {err}"
+                    ));
+                }
+            }
+        }
         BridgeIntent::SetConfigOption { config_id, value } => {
             match transport
                 .send_request(DaemonRequest::SessionSetConfigOption {
@@ -588,11 +761,18 @@ async fn execute_intent<T: RemoteTuiTransport>(
                     .unwrap_or_else(|| "attachment.bin".to_string());
                 let mime_type = guess_mime(&filename).to_string();
                 match transport
-                    .upload_attachment(session_id, filename.clone(), mime_type, bytes)
+                    .upload_attachment(session_id, filename.clone(), mime_type.clone(), bytes)
                     .await
                 {
                     Ok(remote_path) => {
-                        widget.push_info_notice(format!("Uploaded {filename} -> {remote_path}"));
+                        let pill = widget.composer.attach_staged_file(
+                            remote_path.clone(),
+                            filename.clone(),
+                            mime_type,
+                        );
+                        widget.push_info_notice(format!(
+                            "Staged {pill} -> {remote_path} (press Enter to send with prompt)"
+                        ));
                     }
                     Err(err) => {
                         widget.push_error_notice(format!("Upload failed: {err}"));
@@ -647,13 +827,24 @@ async fn execute_intent<T: RemoteTuiTransport>(
             if let Ok((png_bytes, info)) = clipboard_paste::paste_image_as_png() {
                 let filename = format!("clipboard-{}x{}.png", info.width, info.height);
                 match transport
-                    .upload_attachment(session_id, filename, "image/png".to_string(), png_bytes)
+                    .upload_attachment(
+                        session_id,
+                        filename.clone(),
+                        "image/png".to_string(),
+                        png_bytes,
+                    )
                     .await
                 {
                     Ok(remote_path) => {
+                        let pill = widget.composer.attach_staged_image(
+                            remote_path.clone(),
+                            filename,
+                            "image/png".to_string(),
+                            info.width,
+                            info.height,
+                        );
                         widget.push_info_notice(format!(
-                            "Pasted clipboard image ({}x{}) -> {remote_path}",
-                            info.width, info.height
+                            "Staged {pill} -> {remote_path} (will attach as vision image on submit)"
                         ));
                     }
                     Err(err) => {

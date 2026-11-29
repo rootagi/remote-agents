@@ -4,6 +4,7 @@ pub mod auth;
 pub mod broker;
 pub mod ephemeral_auth;
 pub mod installer;
+pub mod port_watch;
 pub mod remote_exec;
 pub mod server;
 pub mod session_mgr;

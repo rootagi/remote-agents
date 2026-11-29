@@ -1074,10 +1074,10 @@ async fn dispatch_request(
             ctx.remote_ptys.release(pty_id).await?;
             Ok(DaemonResponse::Ack)
         }
-        DaemonRequest::SessionListPorts { .. } => Err(WireError::new(
-            ra_proto::WireErrorCode::Internal,
-            "RPC handler not yet wired on this daemon build",
-        )),
+        DaemonRequest::SessionListPorts { session_id } => {
+            let ports = ctx.mgr.list_listening_ports(session_id).await;
+            Ok(DaemonResponse::ListeningPorts(ports))
+        }
     }
 }
 

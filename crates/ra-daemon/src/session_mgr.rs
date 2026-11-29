@@ -2,6 +2,7 @@ use crate::attachments::AttachmentManager;
 use crate::audit::AuditLog;
 use crate::broker::BrokerManager;
 use crate::ephemeral_auth::EphemeralAuthManager;
+use crate::port_watch::discover_listening_ports;
 use crate::store::SessionStore;
 use crate::supervisor::{build_agent_env, resolve_agent_command};
 use crate::workspace::{inspect_workspace, is_within_roots};
@@ -119,6 +120,27 @@ impl SessionManager {
 
     pub fn probed_env(&self) -> &HashMap<String, String> {
         &self.probed_env
+    }
+
+    /// Query listening localhost TCP ports owned by `session_id`'s process tree (or daemon user).
+    pub async fn list_listening_ports(
+        &self,
+        session_id: Option<Uuid>,
+    ) -> Vec<ra_proto::RemotePortInfo> {
+        let root_pgid = if let Some(sid) = session_id {
+            self.live
+                .lock()
+                .await
+                .get(&sid)
+                .and_then(|l| l.handle.pgid())
+                .and_then(|p| u32::try_from(p).ok())
+        } else {
+            None
+        };
+        let uid = self.actor_uid;
+        tokio::task::spawn_blocking(move || discover_listening_ports(root_pgid, uid))
+            .await
+            .unwrap_or_default()
     }
 
     pub async fn register_client_sink(
@@ -553,6 +575,7 @@ impl SessionManager {
         mut event_rx: mpsc::UnboundedReceiver<NormalizedSessionEvent>,
     ) {
         let initial_options = handle.initial_config_options.clone();
+        let pgid_u32 = handle.pgid().and_then(|p| u32::try_from(p).ok());
         let live = Arc::new(LiveSession {
             handle,
             event_tx,
@@ -564,6 +587,38 @@ impl SessionManager {
             .lock()
             .await
             .insert(ra_session_id, Arc::clone(&live));
+
+        // Spawn lightweight 2s port watcher for this session's process group (live-only seq=0 events).
+        if let Some(root_pgid) = pgid_u32 {
+            let live_for_ports = Arc::clone(&self.live);
+            let bcast_for_ports = bcast_tx.clone();
+            let uid = self.actor_uid;
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut last_ports: Vec<ra_proto::RemotePortInfo> = Vec::new();
+                loop {
+                    interval.tick().await;
+                    if !live_for_ports.lock().await.contains_key(&ra_session_id) {
+                        break;
+                    }
+                    let ports = tokio::task::spawn_blocking(move || {
+                        discover_listening_ports(Some(root_pgid), uid)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if ports != last_ports {
+                        last_ports = ports.clone();
+                        let _ = bcast_for_ports.send(SequencedEvent {
+                            session_id: ra_session_id,
+                            seq: 0,
+                            timestamp_ms: now_ms(),
+                            event: NormalizedSessionEvent::ListeningPortsChanged { ports },
+                        });
+                    }
+                }
+            });
+        }
 
         let store = Arc::clone(&self.store);
         let live_map = Arc::clone(&self.live);

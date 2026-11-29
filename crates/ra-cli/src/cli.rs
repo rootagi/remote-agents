@@ -222,6 +222,18 @@ pub enum Commands {
         #[command(subcommand)]
         action: WorktreeAction,
     },
+    /// Forward a remote localhost port to 127.0.0.1 over Mux v3 (works with AllowTcpForwarding=no)
+    Forward {
+        /// Remote port listening on 127.0.0.1 on the SSH host
+        remote_port: u16,
+        /// Optional local port to bind (defaults to matching remote_port, or ephemeral if busy)
+        #[arg(long)]
+        local_port: Option<u16>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Manage the remote daemon lifecycle
     Daemon {
         #[command(subcommand)]

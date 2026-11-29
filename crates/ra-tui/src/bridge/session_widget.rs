@@ -13,6 +13,7 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 use crossterm::event::MouseEvent;
+use ra_proto::AttachmentRef;
 use ra_proto::AttachmentRole;
 use ra_proto::AuditEntry;
 use ra_proto::BrokerLlmApi;
@@ -85,6 +86,10 @@ use super::event_translator;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BridgeIntent {
     SubmitPrompt(String),
+    SubmitPromptWithAttachments {
+        text: String,
+        attachments: Vec<AttachmentRef>,
+    },
     CancelTurn,
     ResolvePermission {
         approval_id: String,
@@ -107,6 +112,11 @@ pub enum BridgeIntent {
         takeover: bool,
     },
     RequestHostsList,
+    RequestListPorts,
+    OpenPortTunnel {
+        remote_port: u16,
+        local_port: Option<u16>,
+    },
     SetConfigOption {
         config_id: String,
         value: String,
@@ -534,7 +544,28 @@ impl RemoteSessionWidget {
                 }
             }
             NormalizedSessionEvent::IdentityBundleRefreshed { .. } => {}
-            NormalizedSessionEvent::ListeningPortsChanged { .. } => {}
+            NormalizedSessionEvent::ListeningPortsChanged { ports } => {
+                let prev_ports: Vec<u16> = self
+                    .telemetry
+                    .listening_ports
+                    .iter()
+                    .map(|p| p.port)
+                    .collect();
+                for p in &ports {
+                    if !prev_ports.contains(&p.port) {
+                        let proc_suffix = p
+                            .process_name
+                            .as_deref()
+                            .map(|n| format!(" ({n})"))
+                            .unwrap_or_default();
+                        self.push_info_notice(format!(
+                            "Port {}{proc_suffix} listening on {} — run `/open {}` to tunnel over Mux v3",
+                            p.port, self.telemetry.host_alias, p.port
+                        ));
+                    }
+                }
+                self.telemetry.listening_ports = ports;
+            }
             NormalizedSessionEvent::ToolCallDiff { diffs, .. } => {
                 self.flush_active_stream();
                 self.flush_active_exec();
@@ -1039,6 +1070,9 @@ impl RemoteSessionWidget {
             ComposerAction::SubmittedPrompt(prompt) => {
                 intents.push(BridgeIntent::SubmitPrompt(prompt));
             }
+            ComposerAction::SubmittedPromptWithAttachments { text, attachments } => {
+                intents.push(BridgeIntent::SubmitPromptWithAttachments { text, attachments });
+            }
             ComposerAction::QueuedPrompt(prompt) => {
                 self.queued_prompts.push_back(prompt);
             }
@@ -1145,6 +1179,24 @@ impl RemoteSessionWidget {
                     "Workspace: {} | Branch: {branch} | Worktree: {wt}",
                     self.telemetry.workspace
                 ));
+            }
+            SlashCommand::Ports => {
+                intents.push(BridgeIntent::RequestListPorts);
+            }
+            SlashCommand::Open => {
+                let mut parts = args.split_whitespace();
+                match parts.next().and_then(|s| s.parse::<u16>().ok()) {
+                    Some(remote_port) => {
+                        let local_port = parts.next().and_then(|s| s.parse::<u16>().ok());
+                        intents.push(BridgeIntent::OpenPortTunnel {
+                            remote_port,
+                            local_port,
+                        });
+                    }
+                    None => {
+                        self.push_info_notice("Usage: /open <remote_port> [local_port]");
+                    }
+                }
             }
             SlashCommand::Attach => {
                 if args.is_empty() {

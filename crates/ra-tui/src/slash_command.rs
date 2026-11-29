@@ -23,6 +23,8 @@ pub enum SlashCommand {
     Takeover,
     Readonly,
     Worktree,
+    Ports,
+    Open,
     Attach,
     Secret,
     Auth,
@@ -51,6 +53,8 @@ impl SlashCommand {
             Self::Takeover => "acquire the [Controller] write lock on this session",
             Self::Readonly => "step down to [ReadOnly] observer mode",
             Self::Worktree => "inspect the active remote git worktree and branch",
+            Self::Ports => "list listening remote ports and active Mux v3 port tunnels",
+            Self::Open => "tunnel a remote localhost port to 127.0.0.1 over Mux v3 (/open <port>)",
             Self::Attach => "upload a local file or image to the remote session",
             Self::Secret => "enter or update a Model B credential in the local OS keyring",
             Self::Auth => "show Model A / Model B broker authentication status",
@@ -76,6 +80,7 @@ impl SlashCommand {
             Self::Model
                 | Self::Reasoning
                 | Self::Mode
+                | Self::Open
                 | Self::Attach
                 | Self::Secret
                 | Self::Sessions
@@ -95,6 +100,8 @@ impl SlashCommand {
                 | Self::Takeover
                 | Self::Readonly
                 | Self::Worktree
+                | Self::Ports
+                | Self::Open
                 | Self::Secret
                 | Self::Auth
                 | Self::Audit
@@ -120,6 +127,8 @@ impl SlashCommand {
                 | Self::Takeover
                 | Self::Readonly
                 | Self::Worktree
+                | Self::Ports
+                | Self::Open
                 | Self::Auth
                 | Self::Audit
                 | Self::Transcript

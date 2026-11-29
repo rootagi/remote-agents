@@ -609,4 +609,21 @@ mod pasted_paths_tests {
             EncodedImageFormat::Other
         );
     }
+
+    #[test]
+    fn encodes_synthetic_rgba_screenshot_to_valid_png() {
+        let width = 4u32;
+        let height = 3u32;
+        let rgba_bytes = vec![255u8; (width * height * 4) as usize];
+        let rgba = image::RgbaImage::from_raw(width, height, rgba_bytes).expect("valid rgba");
+        let dyn_img = image::DynamicImage::ImageRgba8(rgba);
+        let mut png = std::io::Cursor::new(Vec::new());
+        dyn_img
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode png");
+        let bytes = png.into_inner();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let decoded = image::load_from_memory(&bytes).expect("decode png");
+        assert_eq!((decoded.width(), decoded.height()), (width, height));
+    }
 }

@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use secrecy::SecretString;
 use uuid::Uuid;
 
-use crate::client::DaemonClient;
+use crate::client::{DaemonClient, TcpTunnelHandle};
 use crate::orchestrator::connect_host_daemon;
 
 pub struct CliRemoteTransport {
@@ -27,6 +27,7 @@ pub struct CliRemoteTransport {
     client: Arc<DaemonClient>,
     _bridge: SshBridgeProcess,
     vault: OsKeyringVault,
+    active_tunnels: Vec<TcpTunnelHandle>,
 }
 
 impl CliRemoteTransport {
@@ -46,6 +47,7 @@ impl CliRemoteTransport {
             client,
             _bridge: bridge,
             vault: OsKeyringVault::new(),
+            active_tunnels: Vec::new(),
         }
     }
 
@@ -199,5 +201,22 @@ impl RemoteTuiTransport for CliRemoteTransport {
             ]));
         }
         lines
+    }
+
+    fn open_port_tunnel(
+        &mut self,
+        session_id: Uuid,
+        remote_port: u16,
+        local_port: Option<u16>,
+    ) -> BoxFuture<'_, Result<u16>> {
+        Box::pin(async move {
+            let tunnel = self
+                .client
+                .open_tcp_tunnel(Some(session_id), remote_port, local_port)
+                .await?;
+            let bound = tunnel.local_port;
+            self.active_tunnels.push(tunnel);
+            Ok(bound)
+        })
     }
 }

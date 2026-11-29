@@ -4,7 +4,7 @@
 //! (`[Controller]` vs `[ReadOnly]`), auth mode (`Model A` / `Model B Broker`),
 //! SSH connection / reconnect status, ACP mode, token usage, and Git diff counts.
 
-use ra_proto::{AttachmentRole, AuthMode, RemoteGitDiffSummary, SessionStatus};
+use ra_proto::{AttachmentRole, AuthMode, RemoteGitDiffSummary, RemotePortInfo, SessionStatus};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -40,6 +40,8 @@ pub struct RemoteTelemetry {
     pub reasoning_tokens: Option<u64>,
     pub rate_limit_summary: Option<String>,
     pub git_diff_summary: Option<RemoteGitDiffSummary>,
+    pub listening_ports: Vec<RemotePortInfo>,
+    pub forwarded_ports: Vec<(u16, u16)>,
     pub status_banner: Option<String>,
 }
 
@@ -78,6 +80,8 @@ impl RemoteTelemetry {
             reasoning_tokens: None,
             rate_limit_summary: None,
             git_diff_summary: None,
+            listening_ports: Vec::new(),
+            forwarded_ports: Vec::new(),
             status_banner: None,
         }
     }
@@ -175,6 +179,24 @@ impl RemoteTelemetry {
             spans.push(Span::styled(
                 "SSH Disconnected",
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        if !self.forwarded_ports.is_empty() {
+            let fwds: Vec<String> = self
+                .forwarded_ports
+                .iter()
+                .take(3)
+                .map(|(remote, local)| format!(":{remote}→127.0.0.1:{local}"))
+                .collect();
+            spans.push(Span::styled(
+                format!(" · {}", fwds.join(" ")),
+                Style::default().fg(Color::Cyan),
+            ));
+        } else if let Some(first) = self.listening_ports.first() {
+            spans.push(Span::styled(
+                format!(" · :{} (/open {})", first.port, first.port),
+                Style::default().fg(Color::Cyan),
             ));
         }
 
@@ -305,6 +327,24 @@ impl RemoteTelemetry {
                 Style::default().fg(Color::DarkGray),
             ));
         }
+        if !self.forwarded_ports.is_empty() {
+            let fwds: Vec<String> = self
+                .forwarded_ports
+                .iter()
+                .take(3)
+                .map(|(remote, local)| format!(":{remote}→127.0.0.1:{local}"))
+                .collect();
+            line2_spans.push(Span::styled(
+                format!(" · {}", fwds.join(" ")),
+                Style::default().fg(Color::Cyan),
+            ));
+        } else if let Some(first) = self.listening_ports.first() {
+            line2_spans.push(Span::styled(
+                format!(" · :{} (/open {})", first.port, first.port),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+
         if let Some(banner) = &self.status_banner {
             line2_spans.push(Span::styled(
                 format!(" · {banner}"),

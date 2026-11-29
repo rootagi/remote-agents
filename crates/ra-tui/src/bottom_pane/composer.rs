@@ -18,6 +18,7 @@ use std::time::Instant;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
+use ra_proto::AttachmentRef;
 use ra_proto::AvailableCommandSummary;
 use ra_proto::RemoteFileMatch;
 use ratatui::buffer::Buffer;
@@ -53,9 +54,19 @@ const MAX_COMPOSER_VIEWPORT_ROWS: u16 = 8;
 pub enum ComposerAction {
     None,
     SubmittedPrompt(String),
+    SubmittedPromptWithAttachments {
+        text: String,
+        attachments: Vec<AttachmentRef>,
+    },
     QueuedPrompt(String),
-    BuiltinCommand { command: SlashCommand, args: String },
-    AgentCommand { name: String, args: String },
+    BuiltinCommand {
+        command: SlashCommand,
+        args: String,
+    },
+    AgentCommand {
+        name: String,
+        args: String,
+    },
     RequestRemoteFileSearch(String),
     PasteClipboard,
     ReadOnlyBlocked,
@@ -74,6 +85,8 @@ pub struct RemoteComposer {
     paste_burst_enabled: bool,
     pasted_blocks: HashMap<String, String>,
     next_paste_id: usize,
+    staged_attachments: Vec<(String, AttachmentRef)>,
+    next_attachment_id: usize,
     popup: ActivePopup,
     agent_commands: Vec<AvailableCommandSummary>,
     history: Vec<String>,
@@ -100,6 +113,8 @@ impl RemoteComposer {
             paste_burst_enabled: cfg!(windows),
             pasted_blocks: HashMap::new(),
             next_paste_id: 1,
+            staged_attachments: Vec::new(),
+            next_attachment_id: 1,
             popup: ActivePopup::None,
             agent_commands: Vec::new(),
             history: Vec::new(),
@@ -163,6 +178,54 @@ impl RemoteComposer {
         } else {
             false
         }
+    }
+
+    /// Insert a staged remote image attachment badge (`[Image #1: WxH PNG]`) into the composer.
+    pub fn attach_staged_image(
+        &mut self,
+        remote_path: String,
+        filename: String,
+        mime_type: String,
+        width: u32,
+        height: u32,
+    ) -> String {
+        let id = self.next_attachment_id;
+        self.next_attachment_id += 1;
+        let label = format!("[Image #{id}: {width}x{height} PNG]");
+        self.staged_attachments.push((
+            label.clone(),
+            AttachmentRef {
+                remote_path,
+                mime_type,
+                filename,
+            },
+        ));
+        self.textarea.insert_element(&label);
+        self.textarea.insert_str(" ");
+        label
+    }
+
+    /// Insert a staged remote file attachment badge (`[File #1: name]`) into the composer.
+    pub fn attach_staged_file(
+        &mut self,
+        remote_path: String,
+        filename: String,
+        mime_type: String,
+    ) -> String {
+        let id = self.next_attachment_id;
+        self.next_attachment_id += 1;
+        let label = format!("[File #{id}: {filename}]");
+        self.staged_attachments.push((
+            label.clone(),
+            AttachmentRef {
+                remote_path,
+                mime_type,
+                filename,
+            },
+        ));
+        self.textarea.insert_element(&label);
+        self.textarea.insert_str(" ");
+        label
     }
 
     /// Insert pasted text (from bracketed paste or `Ctrl+V`), collapsing large pastes into an atomic badge.
@@ -460,6 +523,31 @@ impl RemoteComposer {
             return ComposerAction::ReadOnlyBlocked;
         }
 
+        // Collect staged attachments whose pills are still present in the composer text.
+        let mut active_attachments = Vec::new();
+        let mut cleaned_prompt = trimmed.to_string();
+        for (label, att) in &self.staged_attachments {
+            if cleaned_prompt.contains(label) {
+                active_attachments.push(att.clone());
+                cleaned_prompt = cleaned_prompt.replace(label, "");
+            }
+        }
+        let final_text = cleaned_prompt.trim().to_string();
+
+        if !active_attachments.is_empty() {
+            let prompt_text = if final_text.is_empty() {
+                "Analyze the attached image(s) / file(s).".to_string()
+            } else {
+                final_text
+            };
+            self.record_history(trimmed.to_string());
+            self.clear_after_submit();
+            return ComposerAction::SubmittedPromptWithAttachments {
+                text: prompt_text,
+                attachments: active_attachments,
+            };
+        }
+
         let prompt = trimmed.to_string();
         self.record_history(prompt.clone());
         self.clear_after_submit();
@@ -491,6 +579,7 @@ impl RemoteComposer {
     fn clear_after_submit(&mut self) {
         self.textarea.set_text_clearing_elements("");
         self.pasted_blocks.clear();
+        self.staged_attachments.clear();
         self.popup = ActivePopup::None;
         self.history_cursor = None;
         self.draft_before_history.clear();
@@ -841,5 +930,33 @@ mod tests {
         assert!(composer.text().contains("[Pasted Content 10 lines #1]"));
         let action = composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(action, ComposerAction::SubmittedPrompt(large));
+    }
+
+    #[test]
+    fn stages_clipboard_image_pill_and_submits_with_attachment_ref() {
+        let mut composer = RemoteComposer::new();
+        let pill = composer.attach_staged_image(
+            "/home/u/.local/state/remote-agents/s1/shot.png".into(),
+            "clipboard-1280x720.png".into(),
+            "image/png".into(),
+            1280,
+            720,
+        );
+        assert_eq!(pill, "[Image #1: 1280x720 PNG]");
+        assert!(composer.text().contains("[Image #1: 1280x720 PNG]"));
+        composer.handle_paste("fix this layout bug".into());
+        let action = composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        match action {
+            ComposerAction::SubmittedPromptWithAttachments { text, attachments } => {
+                assert_eq!(text, "fix this layout bug");
+                assert_eq!(attachments.len(), 1);
+                assert_eq!(attachments[0].mime_type, "image/png");
+                assert_eq!(
+                    attachments[0].remote_path,
+                    "/home/u/.local/state/remote-agents/s1/shot.png"
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }

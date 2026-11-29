@@ -589,6 +589,43 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 print_response(&resp, cli.json)?;
             }
         },
+        Commands::Forward {
+            remote_port,
+            local_port,
+            host,
+            session,
+        } => {
+            let target_host = host
+                .or_else(|| ctx.host.clone())
+                .context("no active host; pass --host")?;
+            let sid = session
+                .as_deref()
+                .map(Uuid::parse_str)
+                .transpose()
+                .context("invalid --session UUID")?;
+            let (client, _bridge) =
+                connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+            let client = Arc::new(client);
+            let tunnel = client.open_tcp_tunnel(sid, remote_port, local_port).await?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "host": target_host,
+                        "local_url": format!("http://127.0.0.1:{}", tunnel.local_port),
+                        "local_port": tunnel.local_port,
+                        "remote_port": tunnel.remote_port,
+                    })
+                );
+            } else {
+                println!(
+                    "Forwarding http://127.0.0.1:{} -> {target_host}:127.0.0.1:{} over Mux v3 (Ctrl+C to stop)",
+                    tunnel.local_port, tunnel.remote_port
+                );
+            }
+            tokio::signal::ctrl_c().await?;
+            drop(tunnel);
+        }
         Commands::Daemon { action } => match action {
             DaemonAction::Status { host } => {
                 let target_host = host
@@ -1456,6 +1493,7 @@ async fn attach_and_interact_tui(
             .collect(),
         animations_enabled: true,
         inline_mode: opts.inline_mode,
+        auto_forward_ports: cfg.defaults.auto_forward_ports,
     };
 
     ra_tui::bridge::run_remote_tui(config, transport).await

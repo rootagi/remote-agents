@@ -342,6 +342,12 @@ impl AcpAgentHandle {
         }
     }
 
+    /// Return the OS process group ID of the spawned agent subprocess, if known.
+    #[must_use]
+    pub fn pgid(&self) -> Option<i32> {
+        self.pgid
+    }
+
     /// Close stdin cleanly and escalate `SIGTERM` -> `SIGKILL` on the process group if needed.
     pub async fn close(self) {
         let _ = self.cmd_tx.send(ControlCommand::Close);

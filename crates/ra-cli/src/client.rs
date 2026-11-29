@@ -16,13 +16,37 @@ use uuid::Uuid;
 type PendingRpcMap =
     Arc<Mutex<HashMap<u64, oneshot::Sender<Result<DaemonResponse, ra_proto::WireError>>>>>;
 type BrokerTxSlot = Arc<Mutex<Option<mpsc::UnboundedSender<(u32, BrokerStreamEvent)>>>>;
+type ClientStreamTable = Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<ClientStreamEvent>>>>;
 
-/// Multiplexed RPC, event-stream, attachment-upload, and Model B broker client connected to `remote-agentsd`.
+/// Incoming daemon-to-client events on an odd `ClientData` stream (e.g. `TcpTunnel` / `RemotePty`).
+#[derive(Debug)]
+pub enum ClientStreamEvent {
+    Data(Vec<u8>),
+    Close,
+    Error(String),
+}
+
+/// Active local TCP listener forwarding `127.0.0.1:<local_port>` -> remote `127.0.0.1:<remote_port>`
+/// over `Mux v3` (works even when SSH `AllowTcpForwarding no` is enforced).
+pub struct TcpTunnelHandle {
+    pub local_port: u16,
+    pub remote_port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TcpTunnelHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Multiplexed RPC, event-stream, attachment-upload, TCP-tunnel, and Model B broker client connected to `remote-agentsd`.
 pub struct DaemonClient {
     out_tx: mpsc::UnboundedSender<MuxFrame>,
     pending: PendingRpcMap,
     events_rx: Mutex<mpsc::UnboundedReceiver<SequencedEvent>>,
     broker_tx_slot: BrokerTxSlot,
+    client_streams: ClientStreamTable,
     next_id: AtomicU64,
     next_odd_channel: AtomicU32,
     _io_tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -42,6 +66,7 @@ impl DaemonClient {
         let (events_tx, events_rx) = mpsc::unbounded_channel::<SequencedEvent>();
         let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let broker_tx_slot: BrokerTxSlot = Arc::new(Mutex::new(None));
+        let client_streams: ClientStreamTable = Arc::new(Mutex::new(HashMap::new()));
 
         let write_handle = tokio::spawn(async move {
             while let Some(frame) = out_rx.recv().await {
@@ -53,6 +78,7 @@ impl DaemonClient {
 
         let pending_reader = Arc::clone(&pending);
         let broker_slot_reader = Arc::clone(&broker_tx_slot);
+        let client_streams_reader = Arc::clone(&client_streams);
         let read_handle = tokio::spawn(async move {
             while let Ok(Some(frame)) = read_frame(&mut reader).await {
                 match frame.frame_type {
@@ -92,35 +118,64 @@ impl DaemonClient {
                     FrameType::StreamOpen
                     | FrameType::StreamData
                     | FrameType::StreamClose
-                    | FrameType::StreamError => {
-                        if ChannelKind::classify(frame.channel_id) == ChannelKind::DaemonBroker
-                            && let Some(tx) = broker_slot_reader.lock().await.as_ref().cloned()
-                        {
-                            let ev = match frame.frame_type {
-                                FrameType::StreamOpen => {
-                                    if let Ok(meta) = frame.decode::<StreamOpenMeta>() {
-                                        Some(BrokerStreamEvent::Open(meta))
-                                    } else {
-                                        None
+                    | FrameType::StreamError => match ChannelKind::classify(frame.channel_id) {
+                        ChannelKind::DaemonBroker => {
+                            if let Some(tx) = broker_slot_reader.lock().await.as_ref().cloned() {
+                                let ev = match frame.frame_type {
+                                    FrameType::StreamOpen => {
+                                        if let Ok(meta) = frame.decode::<StreamOpenMeta>() {
+                                            Some(BrokerStreamEvent::Open(meta))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    FrameType::StreamData => {
+                                        Some(BrokerStreamEvent::Data(frame.payload))
+                                    }
+                                    FrameType::StreamClose => Some(BrokerStreamEvent::Close),
+                                    FrameType::StreamError => {
+                                        let msg = frame.decode::<String>().unwrap_or_else(|_| {
+                                            String::from_utf8_lossy(&frame.payload).into_owned()
+                                        });
+                                        Some(BrokerStreamEvent::Error(msg))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(e) = ev {
+                                    let _ = tx.send((frame.channel_id, e));
+                                }
+                            }
+                        }
+                        ChannelKind::ClientData => {
+                            let ch = frame.channel_id;
+                            match frame.frame_type {
+                                FrameType::StreamData => {
+                                    if let Some(tx) =
+                                        client_streams_reader.lock().await.get(&ch).cloned()
+                                    {
+                                        let _ = tx.send(ClientStreamEvent::Data(frame.payload));
                                     }
                                 }
-                                FrameType::StreamData => {
-                                    Some(BrokerStreamEvent::Data(frame.payload))
+                                FrameType::StreamClose => {
+                                    if let Some(tx) = client_streams_reader.lock().await.remove(&ch)
+                                    {
+                                        let _ = tx.send(ClientStreamEvent::Close);
+                                    }
                                 }
-                                FrameType::StreamClose => Some(BrokerStreamEvent::Close),
                                 FrameType::StreamError => {
                                     let msg = frame.decode::<String>().unwrap_or_else(|_| {
                                         String::from_utf8_lossy(&frame.payload).into_owned()
                                     });
-                                    Some(BrokerStreamEvent::Error(msg))
+                                    if let Some(tx) = client_streams_reader.lock().await.remove(&ch)
+                                    {
+                                        let _ = tx.send(ClientStreamEvent::Error(msg));
+                                    }
                                 }
-                                _ => None,
-                            };
-                            if let Some(e) = ev {
-                                let _ = tx.send((frame.channel_id, e));
+                                _ => {}
                             }
                         }
-                    }
+                        ChannelKind::Control => {}
+                    },
                     FrameType::Hello
                     | FrameType::Pong
                     | FrameType::Ping
@@ -141,6 +196,7 @@ impl DaemonClient {
             pending,
             events_rx: Mutex::new(events_rx),
             broker_tx_slot,
+            client_streams,
             next_id: AtomicU64::new(1),
             next_odd_channel: AtomicU32::new(1),
             _io_tasks: vec![write_handle, read_handle],
@@ -270,6 +326,98 @@ impl DaemonClient {
             sha256,
             staged_bytes,
         ))
+    }
+
+    /// Open a local TCP listener on `127.0.0.1:<local_port>` that multiplexes connections to
+    /// remote `127.0.0.1:<remote_port>` over `Mux v3` (works even with `AllowTcpForwarding no`).
+    pub async fn open_tcp_tunnel(
+        self: &Arc<Self>,
+        session_id: Option<Uuid>,
+        remote_port: u16,
+        preferred_local_port: Option<u16>,
+    ) -> anyhow::Result<TcpTunnelHandle> {
+        let listener = match preferred_local_port {
+            Some(lp) => tokio::net::TcpListener::bind(("127.0.0.1", lp))
+                .await
+                .with_context(|| format!("failed binding local port 127.0.0.1:{lp}"))?,
+            None => match tokio::net::TcpListener::bind(("127.0.0.1", remote_port)).await {
+                Ok(l) => l,
+                Err(_) => tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .context("failed binding ephemeral local tunnel port")?,
+            },
+        };
+        let local_port = listener.local_addr()?.port();
+        let client = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Ok((stream, _peer)) = listener.accept().await {
+                let c = Arc::clone(&client);
+                tokio::spawn(async move {
+                    let ch = c.next_odd_channel.fetch_add(2, Ordering::Relaxed);
+                    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<ClientStreamEvent>();
+                    c.client_streams.lock().await.insert(ch, in_tx);
+
+                    let Ok(open) = MuxFrame::encode(
+                        ch,
+                        FrameType::StreamOpen,
+                        &StreamOpenMeta::TcpTunnel {
+                            session_id,
+                            remote_port,
+                        },
+                    ) else {
+                        c.client_streams.lock().await.remove(&ch);
+                        return;
+                    };
+                    if c.out_tx.send(open).is_err() {
+                        c.client_streams.lock().await.remove(&ch);
+                        return;
+                    }
+
+                    let (mut r, mut w) = stream.into_split();
+                    let out_tx = c.out_tx.clone();
+                    let upload = tokio::spawn(async move {
+                        let mut buf = vec![0u8; 32 * 1024];
+                        loop {
+                            match r.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if let Ok(f) =
+                                        MuxFrame::raw(ch, FrameType::StreamData, buf[..n].to_vec())
+                                        && out_tx.send(f).is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(close) = MuxFrame::raw(ch, FrameType::StreamClose, Vec::new()) {
+                            let _ = out_tx.send(close);
+                        }
+                    });
+
+                    while let Some(ev) = in_rx.recv().await {
+                        match ev {
+                            ClientStreamEvent::Data(bytes) => {
+                                if w.write_all(&bytes).await.is_err() {
+                                    break;
+                                }
+                            }
+                            ClientStreamEvent::Close | ClientStreamEvent::Error(_) => break,
+                        }
+                    }
+                    let _ = w.shutdown().await;
+                    upload.abort();
+                    c.client_streams.lock().await.remove(&ch);
+                });
+            }
+        });
+
+        Ok(TcpTunnelHandle {
+            local_port,
+            remote_port,
+            task,
+        })
     }
 }
 
