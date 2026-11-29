@@ -241,6 +241,25 @@ pub enum Commands {
         #[command(subcommand)]
         action: DaemonAction,
     },
+    /// Expose a remote SSH agent as a local stdio ACP v1 server (for Zed, JetBrains, Neovim)
+    Acp {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
+        #[arg(long, value_enum)]
+        permission: Option<PermissionArg>,
+        #[arg(long, value_enum)]
+        protocol: Option<ProtocolArg>,
+        #[arg(long, value_enum)]
+        auth_mode: Option<AuthModeArg>,
+        #[arg(long)]
+        native_codex: bool,
+    },
+    /// Run a headless non-interactive remote agent turn for CI/scripts (supports `--verify`, `--json`, `--auto-undo-on-fail`)
+    Exec(ExecArgs),
     /// Internal stdio MCP server bridging `--teleport` local agents to remote-agentsd over Mux v3
     #[command(hide = true)]
     InternalMcpBridge {
@@ -374,6 +393,46 @@ pub struct RunArgs {
     /// Run a single non-interactive prompt and exit once the turn finishes
     #[arg(short, long)]
     pub prompt: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ExecArgs {
+    pub agent: String,
+    pub host: String,
+    pub workspace: Option<String>,
+    /// Prompt text (pass `-` or omit when piping prompt via stdin)
+    #[arg(short, long)]
+    pub prompt: Option<String>,
+    /// Shell command executed remotely after the turn finishes (exits 2 if non-zero)
+    #[arg(long)]
+    pub verify: Option<String>,
+    /// Maximum execution duration in seconds before cancelling and exiting 124
+    #[arg(long)]
+    pub timeout: Option<u64>,
+    /// Automatically restore the pre-turn shadow-Git checkpoint if `--verify` fails
+    #[arg(long)]
+    pub auto_undo_on_fail: bool,
+    /// Keep the remote session alive after `exec` exits (default stops it cleanly)
+    #[arg(long)]
+    pub keep_session: bool,
+    /// Create and enter an isolated remote Git worktree before running
+    #[arg(long)]
+    pub worktree: Option<String>,
+    /// Branch name to use or create with `--worktree`
+    #[arg(long)]
+    pub branch: Option<String>,
+    #[arg(long = "add-dir")]
+    pub additional_dirs: Vec<String>,
+    #[arg(long, value_enum)]
+    pub permission: Option<PermissionArg>,
+    #[arg(long, value_enum)]
+    pub protocol: Option<ProtocolArg>,
+    #[arg(long, value_enum)]
+    pub auth_mode: Option<AuthModeArg>,
+    #[arg(long = "attach-file")]
+    pub attach_files: Vec<PathBuf>,
+    #[arg(long)]
+    pub native_codex: bool,
 }
 
 #[derive(Debug, Subcommand)]

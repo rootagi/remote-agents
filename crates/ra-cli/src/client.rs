@@ -328,6 +328,60 @@ impl DaemonClient {
         ))
     }
 
+    /// Stream an in-memory attachment (`<= 10 MiB`, e.g. an IDE clipboard image) over an odd
+    /// `MuxFrame` upload channel and commit it.
+    pub async fn stage_attachment_bytes(
+        &self,
+        session_id: Uuid,
+        filename: String,
+        mime_type: String,
+        bytes: &[u8],
+    ) -> anyhow::Result<AttachmentRef> {
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            anyhow::bail!(
+                "attachment `{filename}` exceeds 10 MiB limit ({} bytes)",
+                bytes.len()
+            );
+        }
+        let attachment_id = Uuid::new_v4();
+        let ch = self.next_odd_channel.fetch_add(2, Ordering::Relaxed);
+        let open = MuxFrame::encode(
+            ch,
+            FrameType::StreamOpen,
+            &StreamOpenMeta::AttachmentUpload {
+                session_id,
+                attachment_id,
+                filename: filename.clone(),
+                mime_type: mime_type.clone(),
+                size_bytes: bytes.len() as u64,
+            },
+        )?;
+        self.out_tx.send(open).context("mux writer closed")?;
+
+        for chunk in bytes.chunks(MAX_STREAM_CHUNK_BYTES) {
+            let df = MuxFrame::raw(ch, FrameType::StreamData, chunk.to_vec())?;
+            self.out_tx.send(df).context("mux writer closed")?;
+        }
+        let close = MuxFrame::raw(ch, FrameType::StreamClose, Vec::new())?;
+        self.out_tx.send(close).context("mux writer closed")?;
+
+        let DaemonResponse::AttachmentStaged { remote_path, .. } = self
+            .request(DaemonRequest::AttachmentCommit {
+                session_id,
+                attachment_id,
+            })
+            .await?
+        else {
+            anyhow::bail!("unexpected AttachmentCommit response");
+        };
+
+        Ok(AttachmentRef {
+            remote_path,
+            mime_type,
+            filename,
+        })
+    }
+
     /// Open a local TCP listener on `127.0.0.1:<local_port>` that multiplexes connections to
     /// remote `127.0.0.1:<remote_port>` over `Mux v3` (works even with `AllowTcpForwarding no`).
     pub async fn open_tcp_tunnel(

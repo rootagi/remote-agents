@@ -840,6 +840,77 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 println!("Stopped remote-agentsd on `{target_host}`.");
             }
         },
+        Commands::Acp {
+            host,
+            agent,
+            workspace,
+            permission,
+            protocol,
+            auth_mode,
+            native_codex,
+        } => {
+            let target_host = host
+                .or_else(|| ctx.host.clone())
+                .context("no active host; pass --host")?;
+            let target_agent = agent
+                .or_else(|| ctx.agent.clone())
+                .unwrap_or_else(|| cfg.defaults.agent.clone());
+            crate::acp_bridge::run_acp_stdio_bridge(
+                &cfg,
+                crate::acp_bridge::AcpBridgeParams {
+                    host_alias: target_host,
+                    agent_name: target_agent,
+                    workspace,
+                    permission_mode: permission
+                        .map(Into::into)
+                        .unwrap_or(cfg.defaults.permission_mode),
+                    protocol_preference: protocol
+                        .map(Into::into)
+                        .unwrap_or(cfg.defaults.protocol_preference),
+                    auth_mode: auth_mode.map(Into::into).unwrap_or(cfg.defaults.auth_mode),
+                    native_codex,
+                    batch: cli.batch,
+                    ssh_backend,
+                },
+            )
+            .await?;
+        }
+        Commands::Exec(args) => {
+            crate::exec::run_headless_exec(
+                &cfg,
+                crate::exec::ExecRunParams {
+                    agent_name: args.agent,
+                    host_alias: args.host,
+                    workspace: args.workspace,
+                    prompt: args.prompt,
+                    verify: args.verify,
+                    timeout_secs: args.timeout,
+                    worktree: args.worktree,
+                    branch: args.branch,
+                    additional_dirs: args.additional_dirs,
+                    permission_mode: args
+                        .permission
+                        .map(Into::into)
+                        .unwrap_or(PermissionMode::AcceptEdits),
+                    protocol_preference: args
+                        .protocol
+                        .map(Into::into)
+                        .unwrap_or(cfg.defaults.protocol_preference),
+                    auth_mode: args
+                        .auth_mode
+                        .map(Into::into)
+                        .unwrap_or(cfg.defaults.auth_mode),
+                    attach_files: args.attach_files,
+                    native_codex: args.native_codex,
+                    auto_undo_on_fail: args.auto_undo_on_fail,
+                    keep_session: args.keep_session,
+                    json_mode: cli.json,
+                    batch: cli.batch,
+                    ssh_backend,
+                },
+            )
+            .await?;
+        }
         Commands::InternalMcpBridge { host, workspace } => {
             crate::teleport::run_internal_mcp_bridge(
                 &cfg,

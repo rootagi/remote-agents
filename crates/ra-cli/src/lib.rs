@@ -1,7 +1,9 @@
+pub mod acp_bridge;
 pub mod broker;
 pub mod cli;
 pub mod client;
 pub mod doctor;
+pub mod exec;
 pub mod orchestrator;
 pub mod secrets;
 pub mod teleport;
@@ -26,6 +28,12 @@ pub async fn run_cli() {
         .try_init();
 
     if let Err(err) = orchestrator::execute(cli).await {
+        if let Some(exec_err) = err.downcast_ref::<exec::ExecExitError>() {
+            if !exec_err.already_reported {
+                eprintln!("Error: {exec_err}");
+            }
+            std::process::exit(i32::from(exec_err.code));
+        }
         eprintln!("Error: {err:#}");
         std::process::exit(i32::from(exit_code_for_error(&err)));
     }
@@ -33,6 +41,9 @@ pub async fn run_cli() {
 
 #[must_use]
 pub fn exit_code_for_error(err: &anyhow::Error) -> u8 {
+    if let Some(exec_err) = err.downcast_ref::<exec::ExecExitError>() {
+        return exec_err.code;
+    }
     if err.downcast_ref::<ConfigError>().is_some() {
         return 2;
     }
