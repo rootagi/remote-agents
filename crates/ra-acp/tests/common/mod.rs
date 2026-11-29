@@ -37,8 +37,16 @@ pub fn python_available() -> bool {
 const MOCK_ACP_SERVER_PY: &str = r#"#!/usr/bin/env python3
 import json
 import os
-import select
+import queue
 import sys
+import threading
+
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 LOG_PATH = os.environ.get("MOCK_LOG_FILE", "")
 MODE = os.environ.get("MOCK_MODE", "v2")  # v1 | v2 | fallback_v1 | native_codex | crash_on_init | invalid_json
@@ -104,15 +112,26 @@ def handle_acp():
     next_server_req_id = 9000
     pending_server_replies = {}
 
-    def read_next_msg():
+    inbox = queue.Queue()
+
+    def _stdin_reader():
         while True:
             line = sys.stdin.readline()
             if not line:
-                return None
+                inbox.put(None)
+                return
             line = line.strip()
             if not line:
                 continue
-            return json.loads(line)
+            inbox.put(json.loads(line))
+
+    threading.Thread(target=_stdin_reader, daemon=True).start()
+
+    def read_next_msg(timeout=None):
+        try:
+            return inbox.get(timeout=timeout)
+        except queue.Empty:
+            return "__TIMEOUT__"
 
     while True:
         msg = read_next_msg()
@@ -355,16 +374,17 @@ def handle_acp():
             if PROMPT_DELAY_MS > 0:
                 steps = max(1, PROMPT_DELAY_MS // 25)
                 for _ in range(steps):
-                    r, _, _ = select.select([sys.stdin], [], [], 0.025)
-                    if r:
-                        sub = read_next_msg()
-                        if sub:
-                            log_req(sub)
-                            if sub.get("method") == "session/cancel":
-                                cancelled = True
-                                if sub.get("id") is not None:
-                                    respond(sub["id"], {})
-                                break
+                    sub = read_next_msg(timeout=0.025)
+                    if sub == "__TIMEOUT__":
+                        continue
+                    if sub is None:
+                        break
+                    log_req(sub)
+                    if sub.get("method") == "session/cancel":
+                        cancelled = True
+                        if sub.get("id") is not None:
+                            respond(sub["id"], {})
+                        break
 
             if cancelled:
                 if MODE == "v2":

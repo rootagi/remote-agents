@@ -202,7 +202,14 @@ fn normalize_v2_covers_markdown_plan_all_notice_severities_and_tool_statuses() {
 
 #[cfg(feature = "native-codex")]
 const MOCK_NATIVE_CODEX_PY: &str = r#"#!/usr/bin/env python3
-import json, os, sys, select, time
+import json, os, queue, sys, threading
+
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 CRASH_ON_PROMPT = os.environ.get("MOCK_CODEX_CRASH", "0") == "1"
 REQ_APPROVAL = os.environ.get("MOCK_CODEX_APPROVAL", "0") == "1"
@@ -218,11 +225,25 @@ def log(obj):
         with open(LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(obj) + "\n")
 
+inbox = queue.Queue()
+
+def _reader():
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            inbox.put(None)
+            return
+        line = line.strip()
+        if not line:
+            continue
+        inbox.put(json.loads(line))
+
+threading.Thread(target=_reader, daemon=True).start()
+
 while True:
-    line = sys.stdin.readline()
-    if not line:
+    msg = inbox.get()
+    if msg is None:
         break
-    msg = json.loads(line)
     log(msg)
     m = msg.get("method", "")
     rid = msg.get("id")
@@ -245,22 +266,26 @@ while True:
         write({"jsonrpc": "2.0", "method": "item/started", "params": {"item": {"id": "cmd-1", "type": "commandExecution", "command": "cargo test"}}})
         if REQ_APPROVAL:
             write({"jsonrpc": "2.0", "id": 777, "method": "item/commandExecution/requestApproval", "params": {"itemId": "cmd-1", "command": "rm -rf /tmp/x", "cwd": "/srv/repo"}})
-            reply_line = sys.stdin.readline()
-            reply_msg = json.loads(reply_line)
+            reply_msg = inbox.get()
+            if reply_msg is None:
+                break
             log(reply_msg)
             decision = reply_msg.get("result", {}).get("decision", "decline")
             write({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"delta": f"approval={decision};"}})
         interrupted = False
         if SLOW_TURN:
             for _ in range(50):
-                r, _, _ = select.select([sys.stdin], [], [], 0.03)
-                if r:
-                    sub = json.loads(sys.stdin.readline())
-                    log(sub)
-                    if sub.get("method") == "turn/interrupt":
-                        write({"jsonrpc": "2.0", "id": sub.get("id"), "result": {}})
-                        interrupted = True
-                        break
+                try:
+                    sub = inbox.get(timeout=0.03)
+                except queue.Empty:
+                    continue
+                if sub is None:
+                    break
+                log(sub)
+                if sub.get("method") == "turn/interrupt":
+                    write({"jsonrpc": "2.0", "id": sub.get("id"), "result": {}})
+                    interrupted = True
+                    break
         write({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": {"id": "cmd-1", "type": "commandExecution", "command": "cargo test"}}})
         write({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"delta": "done"}})
         write({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"status": "interrupted" if interrupted else "completed"}}})

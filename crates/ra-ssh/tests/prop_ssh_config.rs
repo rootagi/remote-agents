@@ -37,6 +37,7 @@ proptest! {
         prop_assert_eq!(parsed.strict_host_key_checking, "yes");
     }
 
+    #[cfg(unix)]
     #[test]
     fn prop_shell_join_posix_executes_without_injection_under_sh(
         args in proptest::collection::vec("[^\x00]{1,24}", 1..8),

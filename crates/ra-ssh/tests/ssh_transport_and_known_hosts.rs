@@ -241,6 +241,7 @@ fn russh_backend_kind_remains_selectable_in_config_when_feature_disabled() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
+    #[cfg(unix)]
     #[test]
     fn prop_shell_join_posix_preserves_arbitrary_ascii_arguments_verbatim(
         args in proptest::collection::vec("[a-zA-Z0-9_.,:/;$`\"'\\\\!@#%^&*()\\[\\]{} -]{0,24}", 1..8),

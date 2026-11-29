@@ -135,3 +135,6 @@ jobs:
 
       - name: Run ProxyJump Bastion E2E
         run: ./tests/e2e/run_bastion_e2e.sh
+
+      - name: Run Airgapped Teleport & Mux v3 Port Tunnel E2E
+        run: ./tests/e2e/run_phase1_airgapped_e2e.sh
