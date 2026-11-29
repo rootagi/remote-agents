@@ -47,12 +47,14 @@ docker cp "$TMP_DIR/id_ed25519.pub" "$TARGET_CID:/home/agentuser/.ssh/authorized
 docker exec "$TARGET_CID" bash -lc '
     chown agentuser:agentuser /home/agentuser/.ssh/authorized_keys &&
     chmod 600 /home/agentuser/.ssh/authorized_keys &&
-    git -C /home/agentuser/project init -q &&
-    git -C /home/agentuser/project config user.email e2e@example.test &&
-    git -C /home/agentuser/project config user.name E2E &&
-    echo "hello" > /home/agentuser/project/README.md &&
-    git -C /home/agentuser/project add README.md &&
-    git -C /home/agentuser/project commit -q -m init
+    su -s /bin/bash agentuser -c "
+        git -C /home/agentuser/project init -q &&
+        git -C /home/agentuser/project config user.email e2e@example.test &&
+        git -C /home/agentuser/project config user.name E2E &&
+        echo hello > /home/agentuser/project/README.md &&
+        git -C /home/agentuser/project add README.md &&
+        git -C /home/agentuser/project commit -q -m init
+    "
 '
 
 cat > "$TMP_DIR/mock_slow_acp.py" <<'PYEOF'
