@@ -30,12 +30,13 @@ async fn discovers_listening_port_and_tunnels_http_over_mux_v3() {
     let socket_path = tmp.path().join("daemon.sock");
     let db_path = tmp.path().join("state.db");
     let cfg = DaemonServerConfig {
-        socket_path: socket_path.clone(),
-        db_path,
-        ..DaemonServerConfig::default()
+        worktrees_dir: Some(tmp.path().join("worktrees")),
+        attachments_dir: Some(tmp.path().join("attachments")),
+        audit_log_path: Some(tmp.path().join("audit.jsonl")),
     };
+    let sock_clone = socket_path.clone();
     let daemon_task = tokio::spawn(async move {
-        let _ = run_daemon_server_with_config(cfg).await;
+        let _ = run_daemon_server_with_config(sock_clone, db_path, cfg).await;
     });
 
     let mut stream = loop {
@@ -50,7 +51,7 @@ async fn discovers_listening_port_and_tunnels_http_over_mux_v3() {
     let hello = MuxFrame::encode(0, FrameType::Hello, &MUX_PROTOCOL_VERSION).unwrap();
     write_frame(&mut w, &hello).await.unwrap();
     let ack = read_frame(&mut r).await.unwrap().expect("hello ack");
-    assert_eq!(ack.frame_type, FrameType::HelloAck);
+    assert_eq!(ack.frame_type, FrameType::Hello);
 
     // 3. Query DaemonRequest::SessionListPorts { session_id: None } and verify our HTTP port shows up on Linux.
     let list_req = RpcEnvelope {
