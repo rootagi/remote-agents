@@ -2,6 +2,7 @@ pub mod attachments;
 pub mod audit;
 pub mod auth;
 pub mod broker;
+pub mod ephemeral_auth;
 pub mod installer;
 pub mod server;
 pub mod session_mgr;

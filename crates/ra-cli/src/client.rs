@@ -65,6 +65,27 @@ impl DaemonClient {
                     }
                     FrameType::SessionEvent => {
                         if let Ok(ev) = frame.decode::<SequencedEvent>() {
+                            if let ra_proto::NormalizedSessionEvent::IdentityBundleRefreshed {
+                                ref agent_id,
+                                ref files,
+                            } = ev.event
+                            {
+                                if let Err(err) = ra_config::apply_refreshed_identity_files_default(
+                                    agent_id, files,
+                                ) {
+                                    tracing::warn!(
+                                        %agent_id,
+                                        %err,
+                                        "failed syncing rotated OAuth credentials back to local machine"
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        %agent_id,
+                                        file_count = files.len(),
+                                        "synced rotated OAuth credentials back to local machine"
+                                    );
+                                }
+                            }
                             let _ = events_tx.send(ev);
                         }
                     }

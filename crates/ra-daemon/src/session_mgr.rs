@@ -1,6 +1,7 @@
 use crate::attachments::AttachmentManager;
 use crate::audit::AuditLog;
 use crate::broker::BrokerManager;
+use crate::ephemeral_auth::EphemeralAuthManager;
 use crate::store::SessionStore;
 use crate::supervisor::{build_agent_env, resolve_agent_command};
 use crate::workspace::{inspect_workspace, is_within_roots};
@@ -45,6 +46,7 @@ pub struct SessionManager {
     locks: Mutex<HashMap<Uuid, SessionLockState>>,
     client_sinks: Mutex<HashMap<Uuid, mpsc::UnboundedSender<MuxFrame>>>,
     broker: Arc<BrokerManager>,
+    ephemeral_auth: Arc<EphemeralAuthManager>,
     attachments: Arc<AttachmentManager>,
     audit: Arc<AuditLog>,
     actor_uid: u32,
@@ -67,9 +69,43 @@ impl SessionManager {
             locks: Mutex::new(HashMap::new()),
             client_sinks: Mutex::new(HashMap::new()),
             broker,
+            ephemeral_auth: Arc::new(EphemeralAuthManager::default()),
             attachments,
             audit,
             actor_uid,
+        }
+    }
+
+    pub fn ephemeral_auth(&self) -> &Arc<EphemeralAuthManager> {
+        &self.ephemeral_auth
+    }
+
+    /// Push a live-only (`seq = 0`, never persisted to SQLite) event directly to the session's
+    /// active controller client (used for rotated OAuth credentials and live port discoveries).
+    pub async fn send_live_event_to_controller(
+        &self,
+        session_id: Uuid,
+        event: NormalizedSessionEvent,
+    ) {
+        let controller_id = {
+            let locks = self.locks.lock().await;
+            locks.get(&session_id).and_then(|s| s.controller)
+        };
+        let Some(cid) = controller_id else {
+            return;
+        };
+        let sink = self.client_sinks.lock().await.get(&cid).cloned();
+        let Some(tx) = sink else {
+            return;
+        };
+        let seq_ev = SequencedEvent {
+            session_id,
+            seq: 0,
+            timestamp_ms: now_ms(),
+            event,
+        };
+        if let Ok(frame) = MuxFrame::encode(0, ra_proto::FrameType::SessionEvent, &seq_ev) {
+            let _ = tx.send(frame);
         }
     }
 
@@ -251,6 +287,12 @@ impl SessionManager {
                 });
             }
             merged_extra_env.extend(broker_env);
+        } else if auth_mode == AuthMode::LocalIdentity {
+            merged_extra_env.extend(
+                self.ephemeral_auth
+                    .env_vars_for_session(ra_session_id)
+                    .await,
+            );
         }
 
         let env = build_agent_env(
@@ -420,6 +462,8 @@ impl SessionManager {
         let mut merged_extra_env = extra_env;
         if auth_mode == AuthMode::LocalBroker {
             merged_extra_env.extend(self.broker.env_vars_for_session(session_id).await);
+        } else if auth_mode == AuthMode::LocalIdentity {
+            merged_extra_env.extend(self.ephemeral_auth.env_vars_for_session(session_id).await);
         }
         let env = build_agent_env(
             &self.probed_env,
@@ -1164,6 +1208,7 @@ impl SessionManager {
             live_owned.handle.close().await;
         }
         self.broker.remove_session(session_id).await;
+        self.ephemeral_auth.cleanup_session(session_id).await;
         self.locks.lock().await.remove(&session_id);
         let _ = self
             .store

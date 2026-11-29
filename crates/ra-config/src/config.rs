@@ -2,7 +2,7 @@ use crate::agents::{AgentCatalogEntry, canonical_agent_id, resolve_agent};
 use crate::paths::{AppPaths, ensure_private_dir};
 use ra_proto::{AcpProtocolPreference, AuthMode, PermissionMode, SshBackendKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use thiserror::Error;
 
@@ -52,6 +52,17 @@ impl StrictHostKeyChecking {
     }
 }
 
+/// Default execution topology for `run` and `start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutionMode {
+    /// Persistent agent inside `remote-agentsd` on the SSH host (survives laptop sleep/disconnect).
+    #[default]
+    Remote,
+    /// Teleported agent running locally on the main computer against remote FS/PTY over Mux v3.
+    Teleport,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DefaultsConfig {
@@ -60,6 +71,8 @@ pub struct DefaultsConfig {
     pub protocol_preference: AcpProtocolPreference,
     pub auth_mode: AuthMode,
     pub attach_replay_limit: u64,
+    pub execution_mode: ExecutionMode,
+    pub auto_forward_ports: bool,
 }
 
 impl Default for DefaultsConfig {
@@ -70,6 +83,8 @@ impl Default for DefaultsConfig {
             protocol_preference: AcpProtocolPreference::Auto,
             auth_mode: AuthMode::RemoteStorage,
             attach_replay_limit: 500,
+            execution_mode: ExecutionMode::Remote,
+            auto_forward_ports: false,
         }
     }
 }
@@ -180,6 +195,8 @@ pub struct AppConfig {
     pub daemon: DaemonConfig,
     pub hosts: BTreeMap<String, HostConfig>,
     pub agents: BTreeMap<String, AgentOverrideConfig>,
+    /// Hosts approved by the user for RAM-only `LocalIdentity` credential projection.
+    pub trusted_identity_hosts: BTreeSet<String>,
 }
 
 impl Default for AppConfig {
@@ -191,6 +208,7 @@ impl Default for AppConfig {
             daemon: DaemonConfig::default(),
             hosts: BTreeMap::new(),
             agents: BTreeMap::new(),
+            trusted_identity_hosts: BTreeSet::new(),
         }
     }
 }

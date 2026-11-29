@@ -42,6 +42,7 @@ impl From<ProtocolArg> for AcpProtocolPreference {
 pub enum AuthModeArg {
     RemoteStorage,
     LocalBroker,
+    LocalIdentity,
 }
 
 impl From<AuthModeArg> for AuthMode {
@@ -49,6 +50,7 @@ impl From<AuthModeArg> for AuthMode {
         match value {
             AuthModeArg::RemoteStorage => Self::RemoteStorage,
             AuthModeArg::LocalBroker => Self::LocalBroker,
+            AuthModeArg::LocalIdentity => Self::LocalIdentity,
         }
     }
 }
@@ -305,6 +307,9 @@ pub struct StartArgs {
     /// Use native Rust `codex app-server --stdio` adapter (requires `native-codex` feature)
     #[arg(long)]
     pub native_codex: bool,
+    /// Auto-confirm interactive remote agent install / local-identity trust prompts
+    #[arg(short = 'y', long)]
+    pub yes: bool,
     /// Run a single non-interactive prompt and exit once the turn finishes
     #[arg(short, long)]
     pub prompt: Option<String>,
@@ -335,6 +340,9 @@ pub struct RunArgs {
     /// Use native Rust `codex app-server --stdio` adapter (requires `native-codex` feature)
     #[arg(long)]
     pub native_codex: bool,
+    /// Auto-confirm interactive remote agent install / local-identity trust prompts
+    #[arg(short = 'y', long)]
+    pub yes: bool,
     /// Run a single non-interactive prompt and exit once the turn finishes
     #[arg(short, long)]
     pub prompt: Option<String>,

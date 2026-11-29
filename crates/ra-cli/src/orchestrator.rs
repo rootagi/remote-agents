@@ -264,7 +264,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Start(args) => {
             run_start_flow(
-                &cfg,
+                &mut cfg,
                 &mut ctx,
                 &paths,
                 args,
@@ -289,10 +289,11 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 branch: args.branch,
                 attach_files: args.attach_files,
                 native_codex: args.native_codex,
+                yes: args.yes,
                 prompt: args.prompt,
             };
             run_start_flow(
-                &cfg,
+                &mut cfg,
                 &mut ctx,
                 &paths,
                 start,
@@ -656,7 +657,7 @@ fn resolve_auth_target(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_start_flow(
-    cfg: &AppConfig,
+    cfg: &mut AppConfig,
     ctx: &mut LocalContext,
     paths: &AppPaths,
     args: StartArgs,
@@ -679,7 +680,7 @@ async fn run_start_flow(
         .protocol
         .map(AcpProtocolPreference::from)
         .unwrap_or(cfg.defaults.protocol_preference);
-    let auth_mode: AuthMode = args
+    let mut auth_mode: AuthMode = args
         .auth_mode
         .map(AuthMode::from)
         .unwrap_or(cfg.defaults.auth_mode);
@@ -743,10 +744,135 @@ async fn run_start_flow(
 
     let pre_session_id = Uuid::now_v7();
     let mut _broker_task = None;
+
+    // 1. Optional preflight & 1-key remote install offer when interactive
+    if !batch
+        && !json_mode
+        && (args.yes || std::io::stdin().is_terminal())
+        && let Ok(DaemonResponse::AgentPreflight(pf)) = client
+            .request(DaemonRequest::AgentPreflight {
+                agent_id: chosen_agent.id.clone(),
+                command: chosen_agent.command.clone(),
+                args: chosen_agent.args.clone(),
+                env_allowlist: chosen_agent.env_allowlist.clone(),
+                protocol_preference: protocol_pref,
+            })
+            .await
+        && !pf.command_found
+    {
+        if let Some(pkg) = chosen_agent.npm_package.as_deref() {
+            let confirmed = if args.yes {
+                true
+            } else {
+                eprint!(
+                    "[agent] `{}` is not installed on `{}`. Install `{pkg}` remotely now (or re-run with `--teleport` for zero remote install)? [Y/n] ",
+                    chosen_agent.id, target.host_alias
+                );
+                let _ = std::io::stderr().flush();
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                let norm = answer.trim().to_ascii_lowercase();
+                norm.is_empty() || norm == "y" || norm == "yes"
+            };
+            if confirmed {
+                let _ = client
+                    .request(DaemonRequest::AgentInstall {
+                        agent_id: chosen_agent.id.clone(),
+                        command: chosen_agent.command.clone(),
+                        npm_package: Some(pkg.to_string()),
+                        binary_url: None,
+                        sha256: None,
+                    })
+                    .await?;
+            }
+        } else {
+            eprintln!(
+                "[agent] `{}` is not installed on `{}` (tip: re-run with `--teleport` to use your local agent binary).",
+                chosen_agent.id, target.host_alias
+            );
+        }
+    }
+
+    // 2. Auth resolution: LocalBroker, explicit LocalIdentity, or seamless LocalIdentity offer
     if auth_mode == AuthMode::LocalBroker {
         let vault = Arc::new(OsKeyringVault::new());
         _broker_task =
             Some(start_broker_for_session(&client, vault, pre_session_id, &chosen_agent.id).await?);
+    } else if auth_mode == AuthMode::LocalIdentity {
+        project_local_identity_for_session(
+            cfg,
+            paths,
+            &client,
+            pre_session_id,
+            &target.host_alias,
+            &chosen_agent.id,
+            batch,
+            args.yes,
+            json_mode,
+        )
+        .await?;
+    } else if auth_mode == AuthMode::RemoteStorage
+        && !chosen_agent.login_optional
+        && !batch
+        && !json_mode
+        && (args.yes || std::io::stdin().is_terminal())
+        && let Ok(DaemonResponse::AuthStatus(probe)) = client
+            .request(DaemonRequest::AuthStatus {
+                agent_id: chosen_agent.id.clone(),
+                command: chosen_agent.command.clone(),
+                args: chosen_agent.args.clone(),
+                env_allowlist: chosen_agent.env_allowlist.clone(),
+            })
+            .await
+        && !probe.authenticated
+        && !probe.login_optional
+        && let Some(bundle) = ra_config::discover_local_identity(&chosen_agent.id)
+    {
+        let already_trusted = cfg.trusted_identity_hosts.contains(&target.host_alias);
+        let should_project = if already_trusted || args.yes {
+            true
+        } else {
+            eprintln!(
+                "[auth] Remote `{}` on `{}` is not logged in, but local credentials exist ({}).",
+                chosen_agent.id, target.host_alias, bundle.source_summary
+            );
+            eprint!(
+                "[auth] Share your local `{}` login with `{}` in RAM-only mode? (Use `--auth-mode=local-broker` or `--teleport` for untrusted hosts) [Y/n] ",
+                chosen_agent.id, target.host_alias
+            );
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            let norm = answer.trim().to_ascii_lowercase();
+            norm.is_empty() || norm == "y" || norm == "yes"
+        };
+        if should_project {
+            if !already_trusted {
+                cfg.trusted_identity_hosts.insert(target.host_alias.clone());
+                let _ = cfg.save(&paths.config_file);
+            }
+            let DaemonResponse::IdentityProjected {
+                backed_by_tmpfs, ..
+            } = client
+                .request(DaemonRequest::IdentityProject {
+                    session_id: pre_session_id,
+                    agent_id: chosen_agent.id.clone(),
+                    files: bundle.files,
+                    env: bundle.env,
+                    allow_disk_fallback: false,
+                })
+                .await?
+            else {
+                anyhow::bail!("unexpected IdentityProject response");
+            };
+            if !use_tui {
+                println!(
+                    "[auth] projected local `{}` login to `{}` (ram_tmpfs={backed_by_tmpfs})",
+                    chosen_agent.id, target.host_alias
+                );
+            }
+            auth_mode = AuthMode::LocalIdentity;
+        }
     }
 
     if !json_mode && !use_tui {
@@ -1445,6 +1571,9 @@ async fn run_remote_auth_login(
 }
 
 fn has_local_desktop_browser() -> bool {
+    if std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         true
@@ -1454,6 +1583,61 @@ fn has_local_desktop_browser() -> bool {
         std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
             || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn project_local_identity_for_session(
+    cfg: &mut AppConfig,
+    paths: &AppPaths,
+    client: &DaemonClient,
+    session_id: Uuid,
+    host_alias: &str,
+    agent_id: &str,
+    batch: bool,
+    auto_yes: bool,
+    json_mode: bool,
+) -> anyhow::Result<()> {
+    let bundle = ra_config::discover_local_identity(agent_id).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no local credentials found on this machine for `{agent_id}`; sign into `{agent_id}` locally or use `--auth-mode remote-storage`"
+        )
+    })?;
+
+    if !cfg.trusted_identity_hosts.contains(host_alias) {
+        if batch && !auto_yes {
+            anyhow::bail!(
+                "host `{host_alias}` is not in `trusted_identity_hosts`; approve interactively once or pass `-y` to allow RAM-only LocalIdentity projection"
+            );
+        }
+        if !auto_yes && !json_mode && std::io::stdin().is_terminal() {
+            eprint!(
+                "[auth] Share your local `{agent_id}` login with `{host_alias}` in RAM-only mode? (Use `--auth-mode=local-broker` or `--teleport` for untrusted hosts) [Y/n] "
+            );
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            let norm = answer.trim().to_ascii_lowercase();
+            if !(norm.is_empty() || norm == "y" || norm == "yes") {
+                anyhow::bail!("LocalIdentity projection declined by user");
+            }
+        }
+        cfg.trusted_identity_hosts.insert(host_alias.to_string());
+        let _ = cfg.save(&paths.config_file);
+    }
+
+    let DaemonResponse::IdentityProjected { .. } = client
+        .request(DaemonRequest::IdentityProject {
+            session_id,
+            agent_id: agent_id.to_string(),
+            files: bundle.files,
+            env: bundle.env,
+            allow_disk_fallback: false,
+        })
+        .await?
+    else {
+        anyhow::bail!("unexpected IdentityProject response");
+    };
+    Ok(())
 }
 
 fn is_local_port_free(port: u16) -> bool {

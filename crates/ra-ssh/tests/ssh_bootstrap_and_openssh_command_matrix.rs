@@ -7,11 +7,15 @@ use std::os::unix::fs::PermissionsExt;
 use tempfile::TempDir;
 
 fn write_mock_ssh(dir: &std::path::Path, script_body: &str) -> std::path::PathBuf {
-    let bin = dir.join("mock-ssh");
-    std::fs::write(&bin, script_body).unwrap();
-    let mut p = std::fs::metadata(&bin).unwrap().permissions();
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("mock-ssh-{id}.tmp"));
+    let bin = dir.join(format!("mock-ssh-{id}"));
+    std::fs::write(&tmp, script_body).unwrap();
+    let mut p = std::fs::metadata(&tmp).unwrap().permissions();
     p.set_mode(0o755);
-    std::fs::set_permissions(&bin, p).unwrap();
+    std::fs::set_permissions(&tmp, p).unwrap();
+    std::fs::rename(&tmp, &bin).unwrap();
     bin
 }
 

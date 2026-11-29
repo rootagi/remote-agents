@@ -34,6 +34,9 @@ pub struct AgentCatalogEntry {
     pub login_command: Option<Vec<String>>,
     pub auth_hint: String,
     pub notes: String,
+    /// True when the agent can run without prior sign-in (e.g. OpenCode free/local models).
+    #[serde(default)]
+    pub login_optional: bool,
 }
 
 /// ACP Registry manifest root (`https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json`).
@@ -110,6 +113,7 @@ pub fn builtin_agents() -> Vec<AgentCatalogEntry> {
             login_command: Some(vec!["agy".into(), "acp".into(), "--login".into()]),
             auth_hint: "Run `agy acp --login` on the host, or configure GEMINI_API_KEY + modelProvider=gemini".into(),
             notes: "Native ACP v1 via `agy acp --stdio` (or `agy_acp_server.par`)".into(),
+            login_optional: false,
         },
         AgentCatalogEntry {
             id: "claude".into(),
@@ -126,6 +130,7 @@ pub fn builtin_agents() -> Vec<AgentCatalogEntry> {
             login_command: Some(vec!["claude".into(), "auth".into(), "login".into()]),
             auth_hint: "Run `claude auth login` or set CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY".into(),
             notes: "Official ACP v1/v2 adapter (@agentclientprotocol/claude-agent-acp)".into(),
+            login_optional: false,
         },
         AgentCatalogEntry {
             id: "codex".into(),
@@ -143,6 +148,7 @@ pub fn builtin_agents() -> Vec<AgentCatalogEntry> {
             login_command: Some(vec!["codex".into(), "login".into(), "--device-auth".into()]),
             auth_hint: "Run `codex login --device-auth` or set OPENAI_API_KEY / CODEX_API_KEY".into(),
             notes: "Official ACP v1/v2 adapter over `codex app-server` (requires Node.js >=22)".into(),
+            login_optional: false,
         },
         AgentCatalogEntry {
             id: "gemini".into(),
@@ -159,6 +165,7 @@ pub fn builtin_agents() -> Vec<AgentCatalogEntry> {
             login_command: Some(vec!["gemini".into()]),
             auth_hint: "Authenticate with Google Cloud Code Assist / Vertex AI or GEMINI_API_KEY".into(),
             notes: "Native ACP v1 via `gemini --acp` (enterprise/paid API; Google AI Pro/Ultra users use `antigravity`)".into(),
+            login_optional: false,
         },
         AgentCatalogEntry {
             id: "opencode".into(),
@@ -171,6 +178,7 @@ pub fn builtin_agents() -> Vec<AgentCatalogEntry> {
             login_command: Some(vec!["opencode".into(), "auth".into(), "login".into()]),
             auth_hint: "Configure provider API key or run `opencode auth login` on the host".into(),
             notes: "Native ACP standalone binary (`opencode acp`)".into(),
+            login_optional: true,
         },
         AgentCatalogEntry {
             id: "goose".into(),
@@ -187,6 +195,7 @@ pub fn builtin_agents() -> Vec<AgentCatalogEntry> {
             login_command: Some(vec!["goose".into(), "configure".into()]),
             auth_hint: "Run `goose configure` or export provider API keys on the host".into(),
             notes: "Native ACP standalone binary (`goose acp`)".into(),
+            login_optional: false,
         },
     ]
 }
@@ -237,6 +246,7 @@ pub fn resolve_agent(
                     login_command: None,
                     auth_hint: "Configured custom ACP agent".into(),
                     notes: "User-defined agent in config.toml".into(),
+                    login_optional: false,
                 });
             }
         }

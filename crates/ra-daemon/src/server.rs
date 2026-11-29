@@ -146,6 +146,25 @@ pub async fn run_daemon_server_with_config(
         Arc::clone(&audit),
         actor_uid,
     ));
+    {
+        let mgr_for_refresh = Arc::clone(&mgr);
+        mgr.ephemeral_auth()
+            .set_refresh_callback(Arc::new(move |session_id, agent_id, files| {
+                let mgr_inner = Arc::clone(&mgr_for_refresh);
+                tokio::spawn(async move {
+                    mgr_inner
+                        .send_live_event_to_controller(
+                            session_id,
+                            ra_proto::NormalizedSessionEvent::IdentityBundleRefreshed {
+                                agent_id,
+                                files,
+                            },
+                        )
+                        .await;
+                });
+            }))
+            .await;
+    }
 
     let listener = UnixListener::bind(&socket_path)?;
     #[cfg(unix)]
@@ -215,6 +234,7 @@ pub async fn run_daemon_server_with_config(
         }
     }
 
+    ctx.mgr.ephemeral_auth().cleanup_all().await;
     let _ = std::fs::remove_file(&socket_path);
     Ok(())
 }
@@ -807,9 +827,46 @@ async fn dispatch_request(
                 Ok(DaemonResponse::SessionConfigOptions { options })
             }
         }
-        DaemonRequest::IdentityProject { .. }
-        | DaemonRequest::IdentityCleanup { .. }
-        | DaemonRequest::RemoteFsRead { .. }
+        DaemonRequest::IdentityProject {
+            session_id,
+            agent_id,
+            files,
+            env,
+            allow_disk_fallback,
+        } => {
+            let real_home = ctx.mgr.probed_env().get("HOME").map(PathBuf::from);
+            let file_count = files.len();
+            let env_count = env.len();
+            let (runtime_dir, backed_by_tmpfs) = ctx
+                .mgr
+                .ephemeral_auth()
+                .project(
+                    session_id,
+                    agent_id.clone(),
+                    files,
+                    env,
+                    allow_disk_fallback,
+                    real_home.as_deref(),
+                )
+                .await?;
+            let _ = ctx.audit.record(
+                &client_id.to_string(),
+                AuditAction::IdentityProject,
+                Some(session_id),
+                format!(
+                    "agent={agent_id} files={file_count} env={env_count} tmpfs={backed_by_tmpfs}"
+                ),
+            );
+            Ok(DaemonResponse::IdentityProjected {
+                runtime_dir,
+                backed_by_tmpfs,
+            })
+        }
+        DaemonRequest::IdentityCleanup { session_id } => {
+            ctx.mgr.ephemeral_auth().cleanup_session(session_id).await;
+            Ok(DaemonResponse::Ack)
+        }
+        DaemonRequest::RemoteFsRead { .. }
         | DaemonRequest::RemoteFsWrite { .. }
         | DaemonRequest::RemoteFsList { .. }
         | DaemonRequest::RemoteFsSearch { .. }
