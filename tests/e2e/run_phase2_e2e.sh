@@ -243,7 +243,7 @@ r = json.loads(sys.stdin.read())
 rep = r["PruneReport"]
 assert rep["sessions_deleted"] >= 2, rep
 assert rep["snapshots_deleted"] >= 2, rep
-print(f"Pruned {rep[\"sessions_deleted\"]} sessions, {rep[\"snapshots_deleted\"]} snapshots")
+print("Pruned", rep["sessions_deleted"], "sessions,", rep["snapshots_deleted"], "snapshots")
 '
 
 "$CLI_BIN" --config "$TMP_DIR/config.toml" daemon stop --host p2box
