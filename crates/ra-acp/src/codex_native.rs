@@ -204,7 +204,12 @@ pub async fn spawn_codex_native(
         };
 
         let mut initial_config_options = Vec::new();
-        if let Ok(Ok(models_val)) = rpc_call("model/list", json!({})).await {
+        if let Ok(Ok(Ok(models_val))) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            rpc_call("model/list", json!({})),
+        )
+        .await
+        {
             initial_config_options = parse_codex_model_list(&models_val);
         }
 

@@ -233,6 +233,8 @@ while True:
         write({"jsonrpc": "2.0", "id": rid, "result": {"thread": {"id": "th-native-1"}}})
     elif m == "thread/resume":
         write({"jsonrpc": "2.0", "id": rid, "result": {"thread": {"id": params.get("threadId", "th-resumed")}}})
+    elif m == "model/list":
+        write({"jsonrpc": "2.0", "id": rid, "result": {"data": []}})
     elif m == "turn/start":
         write({"jsonrpc": "2.0", "id": rid, "result": {"turn": {"id": "turn-1"}}})
         if CRASH_ON_PROMPT:
