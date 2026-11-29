@@ -1,6 +1,9 @@
 use crate::transport::{SshBridgeProcess, SshEndpoint, SshError, SshTransport};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
@@ -49,6 +52,7 @@ struct ProbeSummary {
     version_line: String,
     remote_sha: Option<String>,
     running: Option<RemoteRunningState>,
+    has_gzip: bool,
 }
 
 /// Probes, uploads (when missing or mismatched), starts, and bridges `remote-agentsd`.
@@ -87,7 +91,8 @@ impl<'a, T: SshTransport> DaemonBootstrapper<'a, T> {
                 stale=0; \
                 if [ -n \"$exe_link\" ] && [ -n \"$bin_real\" ] && [ \"$exe_link\" != \"$bin_real\" ]; then stale=1; fi; \
                 echo \"RUNNING ${active:-0} ${run_sha:-NONE} $stale\"; \
-            else echo STOPPED; fi'";
+            else echo STOPPED; fi; \
+            if command -v gzip >/dev/null 2>&1; then echo GZIP; else echo NOGZIP; fi'";
         let probe = self
             .transport
             .exec_capture(endpoint.clone(), probe_cmd, None)
@@ -138,7 +143,8 @@ impl<'a, T: SshTransport> DaemonBootstrapper<'a, T> {
                 expected_sha = %digest,
                 "bootstrapping remote-agentsd"
             );
-            self.upload_daemon_bytes(&endpoint, bytes, digest).await?;
+            self.upload_daemon_bytes(&endpoint, bytes, digest, summary.has_gzip)
+                .await?;
             true
         } else {
             debug!("remote-agentsd already up to date");
@@ -197,13 +203,35 @@ impl<'a, T: SshTransport> DaemonBootstrapper<'a, T> {
         endpoint: &SshEndpoint<'_>,
         bytes: &[u8],
         digest: &str,
+        remote_has_gzip: bool,
     ) -> Result<(), BootstrapError> {
         let short_sha = &digest[..digest.len().min(12)];
+        let compressed = if remote_has_gzip {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            if enc.write_all(bytes).is_ok() {
+                enc.finish().ok().filter(|gz| gz.len() < bytes.len())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (payload, unpack_cmd): (&[u8], &str) = match compressed.as_deref() {
+            Some(gz) => {
+                debug!(
+                    raw_bytes = bytes.len(),
+                    gzip_bytes = gz.len(),
+                    "compressing remote-agentsd upload with gzip"
+                );
+                (gz, "gzip -dc > \"$tmp\"")
+            }
+            None => (bytes, "cat > \"$tmp\""),
+        };
         let remote_cmd = format!(
             "sh -ec 'umask 077; \
              mkdir -p \"$HOME/.local/share/remote-agents/bin\" \"$HOME/.local/share/remote-agents/tmp\"; \
              tmp=$(mktemp \"$HOME/.local/share/remote-agents/tmp/daemon.XXXXXX\"); \
-             cat > \"$tmp\"; \
+             {unpack_cmd}; \
              if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum \"$tmp\" | cut -d\" \" -f1); \
              elif command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 \"$tmp\" | cut -d\" \" -f1); \
              else echo \"missing sha256 tool\" >&2; rm -f \"$tmp\"; exit 1; fi; \
@@ -216,7 +244,7 @@ impl<'a, T: SshTransport> DaemonBootstrapper<'a, T> {
 
         let res = self
             .transport
-            .exec_capture(endpoint.clone(), &remote_cmd, Some(bytes))
+            .exec_capture(endpoint.clone(), &remote_cmd, Some(payload))
             .await?;
 
         if !res.success {
@@ -306,11 +334,13 @@ fn parse_probe_output(stdout: &str) -> Result<ProbeSummary, BootstrapError> {
             exe_mismatch,
         })
     });
+    let has_gzip = lines.next().is_some_and(|line| line.trim() == "GZIP");
     Ok(ProbeSummary {
         arch,
         version_line,
         remote_sha,
         running,
+        has_gzip,
     })
 }
 
@@ -357,36 +387,66 @@ pub fn find_local_daemon_binary(arch: &str) -> Option<PathBuf> {
         }
     }
 
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    find_local_daemon_binary_from(arch, exe_dir.as_deref(), cwd.as_deref())
+}
+
+/// Locate a local `remote-agentsd` binary for `arch` given an explicit executable directory and working directory.
+#[must_use]
+pub fn find_local_daemon_binary_from(
+    arch: &str,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
     let host_matches = host_linux_arch() == Some(arch);
+    let named_daemon = format!("remote-agentsd-linux-{arch}");
+    let musl_triple = format!("{arch}-unknown-linux-musl");
     let mut candidates = Vec::new();
     let mut prefer_debug = false;
 
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
+    if let Some(dir) = exe_dir {
         let dir_str = dir.to_string_lossy();
         prefer_debug = dir_str.contains("/debug") || dir_str.contains("\\debug");
-        candidates.push(dir.join(format!("remote-agentsd-linux-{arch}")));
+        // Release archive & installer layouts:
+        //   <prefix>/bin/remote-agents + <prefix>/bin/remote-agentsd-linux-{arch}
+        //   <prefix>/bin/remote-agents + <prefix>/share/remote-agents/remote-agentsd-linux-{arch}
+        //   <archive>/remote-agents    + <archive>/share/remote-agents/remote-agentsd-linux-{arch}
+        candidates.push(dir.join(&named_daemon));
+        candidates.push(dir.join("share/remote-agents").join(&named_daemon));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("share/remote-agents").join(&named_daemon));
+        }
         if host_matches {
             candidates.push(dir.join("remote-agentsd"));
         }
         // If running from target/{debug,release}/deps (e.g. cargo test), check parent profile dir.
         if let Some(parent) = dir.parent() {
-            candidates.push(parent.join(format!("remote-agentsd-linux-{arch}")));
+            candidates.push(parent.join(&named_daemon));
             if host_matches {
                 candidates.push(parent.join("remote-agentsd"));
             }
         }
-        // Walk up ancestors for workspace `target/{release,debug}`.
+        // Walk up ancestors for workspace `target/{dist,musl,release,debug}`.
         for ancestor in dir.ancestors().take(6) {
+            let target_root = ancestor.join("target");
+            candidates.push(target_root.join("dist").join(&named_daemon));
             let profiles = if prefer_debug {
                 ["debug", "release"]
             } else {
                 ["release", "debug"]
             };
             for profile in profiles {
-                let target_dir = ancestor.join("target").join(profile);
-                candidates.push(target_dir.join(format!("remote-agentsd-linux-{arch}")));
+                candidates.push(
+                    target_root
+                        .join(&musl_triple)
+                        .join(profile)
+                        .join("remote-agentsd"),
+                );
+                let target_dir = target_root.join(profile);
+                candidates.push(target_dir.join(&named_daemon));
                 if host_matches {
                     candidates.push(target_dir.join("remote-agentsd"));
                 }
@@ -394,15 +454,37 @@ pub fn find_local_daemon_binary(arch: &str) -> Option<PathBuf> {
         }
     }
 
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_dir = PathBuf::from(home);
+        candidates.push(
+            home_dir
+                .join(".local/share/remote-agents")
+                .join(&named_daemon),
+        );
+        candidates.push(
+            home_dir
+                .join(".local/share/remote-agents/bin")
+                .join(&named_daemon),
+        );
+    }
+
+    if let Some(cwd) = cwd {
+        let target_root = cwd.join("target");
+        candidates.push(target_root.join("dist").join(&named_daemon));
         let profiles = if prefer_debug {
             ["debug", "release"]
         } else {
             ["release", "debug"]
         };
         for profile in profiles {
-            let target_dir = cwd.join("target").join(profile);
-            candidates.push(target_dir.join(format!("remote-agentsd-linux-{arch}")));
+            candidates.push(
+                target_root
+                    .join(&musl_triple)
+                    .join(profile)
+                    .join("remote-agentsd"),
+            );
+            let target_dir = target_root.join(profile);
+            candidates.push(target_dir.join(&named_daemon));
             if host_matches {
                 candidates.push(target_dir.join("remote-agentsd"));
             }

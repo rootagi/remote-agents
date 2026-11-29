@@ -19,7 +19,9 @@ pub use local_identity::{
     discover_local_identity, discover_local_identity_with, validate_ephemeral_rel_path,
 };
 pub use paths::{AppPaths, ensure_private_dir, remote_daemon_bin_path};
+#[cfg(feature = "local-keyring")]
+pub use secrets::OsKeyringVault;
 pub use secrets::{
-    InMemorySecretVault, KEYRING_SERVICE, OsKeyringVault, ProviderSpec, SecretVault,
-    SecretVaultError, known_providers, resolve_provider_spec,
+    InMemorySecretVault, KEYRING_SERVICE, ProviderSpec, SecretVault, SecretVaultError,
+    known_providers, resolve_provider_spec,
 };

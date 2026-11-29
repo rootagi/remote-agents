@@ -7,6 +7,7 @@ use ra_config::{
 use ra_proto::{AcpProtocolPreference, AuthMode, BrokerLlmApi, PermissionMode, SshBackendKind};
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 
@@ -114,15 +115,18 @@ fn app_config_save_and_load_enforces_private_unix_permissions() {
     cfg.save(&cfg_path).unwrap();
     assert!(cfg_path.is_file());
 
-    let dir_mode = std::fs::metadata(cfg_path.parent().unwrap())
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(dir_mode, 0o700);
+    #[cfg(unix)]
+    {
+        let dir_mode = std::fs::metadata(cfg_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
 
-    let file_mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(file_mode, 0o600);
+        let file_mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+    }
 
     let loaded = AppConfig::load(&cfg_path).unwrap();
     assert_eq!(loaded.defaults.agent, "codex");
@@ -226,6 +230,7 @@ fn app_paths_stage3_helpers_and_remote_daemon_path() {
 
     let priv_dir = dir.path().join("priv/sub");
     ensure_private_dir(&priv_dir).unwrap();
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777,
         0o700

@@ -27,7 +27,7 @@ hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util.workspace = true
 ra-acp.workspace = true
-ra-config.workspace = true
+ra-config = { workspace = true, features = ["local-keyring"] }
 ra-proto.workspace = true
 ra-tui.workspace = true
 ra-ssh.workspace = true

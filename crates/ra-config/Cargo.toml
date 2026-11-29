@@ -6,9 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 description = "Configuration schemas, agent registry profiles, XDG paths, secrets, and local context for remote-agents"
 
+[features]
+default = []
+local-keyring = ["dep:keyring"]
+
 [dependencies]
 directories.workspace = true
-keyring.workspace = true
+keyring = { workspace = true, optional = true }
 ra-proto.workspace = true
 secrecy.workspace = true
 serde.workspace = true

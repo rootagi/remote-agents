@@ -466,3 +466,86 @@ async fn bootstrapper_auto_upgrades_on_sha256_mismatch_and_restarts_only_when_id
     assert!(args.iter().any(|a| a == "ExitOnForwardFailure=no"));
     assert_eq!(args[0], "-t");
 }
+
+#[tokio::test]
+async fn bootstrapper_gzip_compresses_daemon_upload_when_remote_has_gzip() {
+    let _guard = ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let fake_bin = dir.path().join("remote-agentsd");
+    // Highly compressible payload simulating an ELF binary.
+    let bin_bytes: Vec<u8> = b"#!/bin/sh\n# remote-agentsd mock payload\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(16 * 1024)
+        .collect();
+    std::fs::write(&fake_bin, &bin_bytes).unwrap();
+
+    let mock = MockTransport::new(vec![
+        Ok(SshCaptureOutput {
+            status_code: Some(0),
+            success: true,
+            stdout: b"Linux x86_64\nMISSING\nMISSING\nSTOPPED\nGZIP\n".to_vec(),
+            stderr: String::new(),
+        }),
+        Ok(SshCaptureOutput {
+            status_code: Some(0),
+            success: true,
+            stdout: Vec::new(),
+            stderr: String::new(),
+        }),
+        Ok(SshCaptureOutput {
+            status_code: Some(0),
+            success: true,
+            stdout: Vec::new(),
+            stderr: String::new(),
+        }),
+    ]);
+
+    unsafe {
+        std::env::set_var("REMOTE_AGENTS_DAEMON_BIN", &fake_bin);
+    }
+    let boot = DaemonBootstrapper::new(&mock);
+    let ep = SshEndpoint {
+        destination: "alice@fastbox",
+        port: None,
+        identity_file: None,
+        batch_mode: true,
+    };
+    let res = boot.connect_bridge(ep, false).await;
+    unsafe {
+        std::env::remove_var("REMOTE_AGENTS_DAEMON_BIN");
+    }
+
+    let (outcome, _bridge) = res.unwrap();
+    assert!(outcome.uploaded_daemon);
+    let calls = mock.calls.lock().unwrap();
+    assert!(
+        calls[1].command.contains("gzip -dc > \"$tmp\""),
+        "expected gzip decompression in upload command: {}",
+        calls[1].command
+    );
+    let uploaded_len = calls[1].stdin_len.expect("uploaded stdin bytes");
+    assert!(
+        uploaded_len < bin_bytes.len() / 4,
+        "expected strong gzip compression, got {uploaded_len} vs {}",
+        bin_bytes.len()
+    );
+}
+
+#[test]
+fn finds_bundled_daemon_in_release_share_directory() {
+    use ra_ssh::bootstrap::find_local_daemon_binary_from;
+
+    let tmp = tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let share_dir = tmp.path().join("share/remote-agents");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&share_dir).unwrap();
+
+    let bundled = share_dir.join("remote-agentsd-linux-aarch64");
+    std::fs::write(&bundled, b"fake-static-musl-daemon").unwrap();
+
+    let found = find_local_daemon_binary_from("aarch64", Some(&bin_dir), Some(tmp.path()));
+    assert_eq!(found.as_deref(), Some(bundled.as_path()));
+}

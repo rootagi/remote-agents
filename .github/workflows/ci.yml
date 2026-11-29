@@ -61,6 +61,58 @@ jobs:
       - name: Check benchmarks compile
         run: cargo check --benches -p ra-proto -p ra-daemon
 
+  static-musl-daemon:
+    name: Static musl remote-agentsd (x86_64 + aarch64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with musl targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl-daemon
+
+      - name: Build and verify static musl daemons
+        run: ./scripts/build-dist.sh
+
+      - name: Smoke-test x86_64 static daemon binary
+        run: ./target/dist/remote-agentsd-linux-x86_64 --version
+
+  cross-platform-client:
+    name: Client Build & Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: client-${{ matrix.os }}
+
+      - name: Build remote-agents CLI
+        run: cargo build -p ra-cli --bin remote-agents
+
+      - name: Run client crate tests
+        run: cargo test -p ra-proto -p ra-config -p ra-ssh -p ra-acp -p ra-cli --no-fail-fast
+
   docker-e2e:
     name: Docker OpenSSH & Bastion E2E Harness
     runs-on: ubuntu-latest

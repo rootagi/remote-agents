@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use ra_config::{SshConfig, StrictHostKeyChecking};
 use ra_ssh::transport::{SshTransport, classify_ssh_stderr};
 use ra_ssh::{

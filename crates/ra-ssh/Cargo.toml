@@ -11,6 +11,7 @@ default = []
 russh-transport = ["dep:russh"]
 
 [dependencies]
+flate2.workspace = true
 ra-config.workspace = true
 ra-proto.workspace = true
 russh = { workspace = true, optional = true }

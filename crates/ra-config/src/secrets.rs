@@ -87,11 +87,13 @@ pub trait SecretVault: Send + Sync {
 }
 
 /// Production secret vault backed by the host OS keyring (`Secret Service`, `Keychain`, `Credential Manager`).
+#[cfg(feature = "local-keyring")]
 #[derive(Debug, Default, Clone)]
 pub struct OsKeyringVault {
     service: String,
 }
 
+#[cfg(feature = "local-keyring")]
 impl OsKeyringVault {
     #[must_use]
     pub fn new() -> Self {
@@ -111,6 +113,7 @@ impl OsKeyringVault {
     }
 }
 
+#[cfg(feature = "local-keyring")]
 impl SecretVault for OsKeyringVault {
     fn set_secret(&self, provider: &str, secret: SecretString) -> Result<(), SecretVaultError> {
         let trimmed = secret.expose_secret().trim();

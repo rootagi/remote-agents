@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build-daemons:
+    name: Build Static Linux Daemons (musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with musl targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-musl-daemons
+
+      - name: Build static musl remote-agentsd binaries
+        run: ./scripts/build-dist.sh
+
+      - name: Upload daemon artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-daemons
+          path: |
+            target/dist/remote-agentsd-linux-x86_64
+            target/dist/remote-agentsd-linux-aarch64
+
+  build-clients:
+    name: Build Client Archive (${{ matrix.slug }})
+    needs: build-daemons
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            slug: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - os: macos-14
+            slug: darwin-aarch64
+            target: aarch64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - os: macos-13
+            slug: darwin-x86_64
+            target: x86_64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            slug: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libssl-dev libdbus-1-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-client-${{ matrix.slug }}
+
+      - name: Download static Linux daemons
+        uses: actions/download-artifact@v4
+        with:
+          name: static-daemons
+          path: bundled-daemons
+
+      - name: Build release client binary
+        run: cargo build --release --target ${{ matrix.target }} -p ra-cli --bin remote-agents
+
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist/stage/share/remote-agents
+          cp "target/${{ matrix.target }}/release/remote-agents" dist/stage/remote-agents
+          cp bundled-daemons/remote-agentsd-linux-* dist/stage/share/remote-agents/
+          chmod 0755 dist/stage/remote-agents dist/stage/share/remote-agents/remote-agentsd-linux-*
+          tar -C dist/stage -czf "dist/remote-agents-${{ matrix.slug }}.tar.gz" remote-agents share
+
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist/stage/share/remote-agents -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/remote-agents.exe" dist/stage/remote-agents.exe
+          Copy-Item bundled-daemons/remote-agentsd-linux-* dist/stage/share/remote-agents/
+          Compress-Archive -Path dist/stage/remote-agents.exe, dist/stage/share -DestinationPath "dist/remote-agents-${{ matrix.slug }}.zip"
+
+      - name: Upload client archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-${{ matrix.slug }}
+          path: dist/remote-agents-${{ matrix.slug }}.${{ matrix.archive }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-daemons, build-clients]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
