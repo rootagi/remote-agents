@@ -222,7 +222,7 @@ impl EphemeralAuthManager {
             let is_ram = is_tmpfs_backed(base);
             if !is_ram && !allow_disk_fallback {
                 return Err(WireError::new(
-                    WireErrorCode::PermissionDenied,
+                    WireErrorCode::Unauthorized,
                     format!(
                         "refusing to project LocalIdentity credentials onto non-tmpfs directory `{}`",
                         base.display()
@@ -265,7 +265,7 @@ impl EphemeralAuthManager {
         }
 
         Err(WireError::new(
-            WireErrorCode::PermissionDenied,
+            WireErrorCode::Unauthorized,
             "refusing to project LocalIdentity credentials: neither $XDG_RUNTIME_DIR nor /dev/shm is backed by tmpfs",
         ))
     }
@@ -442,7 +442,7 @@ mod tests {
             )
             .await
             .expect_err("must reject non-tmpfs without allow_disk_fallback");
-        assert_eq!(err.code, WireErrorCode::PermissionDenied);
+        assert_eq!(err.code, WireErrorCode::Unauthorized);
     }
 
     #[tokio::test]
