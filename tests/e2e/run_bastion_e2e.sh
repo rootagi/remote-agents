@@ -157,7 +157,12 @@ echo "[3/6] Verifying doctor + bootstrap across ProxyJump bastion (target AllowT
 echo "[4/6] Starting slow ACP turn and killing local ssh/CLI mid-turn (SIGKILL)..."
 "$CLI_BIN" --config "$TMP_DIR/config.toml" run custom-bastion target-via-bastion /home/agentuser/project --prompt "stream chunks" > "$TMP_DIR/run.out" 2>&1 &
 RUN_PID=$!
-sleep 1.0
+for _ in $(seq 1 60); do
+    if grep -q "Chunk-1" "$TMP_DIR/run.out" 2>/dev/null; then
+        break
+    fi
+    sleep 0.25
+done
 kill -9 "$RUN_PID" 2>/dev/null || true
 wait "$RUN_PID" 2>/dev/null || true
 

@@ -8,6 +8,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
   REMOTE_AGENTS_SKIP_ENV_PROBE: "1"
 
 concurrency:
