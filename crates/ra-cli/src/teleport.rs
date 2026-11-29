@@ -400,7 +400,7 @@ pub async fn run_teleport_session(
     let handle = Arc::new(handle);
     let teleport_sid = Uuid::now_v7();
 
-    let handle_ev = Arc::clone(&handle);
+    let handle_ev = Arc::downgrade(&handle);
     let json_mode = params.json_mode;
     let ev_task = tokio::spawn(async move {
         let mut seq = 0_u64;
@@ -420,16 +420,17 @@ pub async fn run_teleport_session(
             } = ev
             {
                 let decision = prompt_permission_decision(&options);
-                let _ = handle_ev.respond_permission(&approval_id, decision);
+                if let Some(h) = handle_ev.upgrade() {
+                    let _ = h.respond_permission(&approval_id, decision);
+                }
             }
         }
     });
 
+    let mut one_shot_stop: Option<String> = None;
     if let Some(prompt_text) = params.one_shot_prompt {
         let stop_reason = handle.send_prompt(prompt_text).await?;
-        if !params.json_mode {
-            println!("\n[teleport] turn completed ({stop_reason})");
-        }
+        one_shot_stop = Some(stop_reason);
     } else {
         println!(
             "[teleport] interactive mode ready (type prompts, `/quit` to exit; closing laptop pauses teleported turns)"
@@ -449,6 +450,7 @@ pub async fn run_teleport_session(
             }
             match handle.send_prompt(trimmed.to_string()).await {
                 Ok(reason) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     if !params.json_mode {
                         println!("\n[teleport] turn completed ({reason})");
                     }
@@ -458,9 +460,14 @@ pub async fn run_teleport_session(
         }
     }
 
-    ev_task.abort();
     if let Ok(owned) = Arc::try_unwrap(handle) {
         owned.close().await;
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ev_task).await;
+    if let Some(stop_reason) = one_shot_stop
+        && !params.json_mode
+    {
+        println!("\n[teleport] turn completed ({stop_reason})");
     }
     Ok(())
 }
