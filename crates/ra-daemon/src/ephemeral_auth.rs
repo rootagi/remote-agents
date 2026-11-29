@@ -455,8 +455,8 @@ mod tests {
         let allow_fallback = !is_tmpfs_backed(&base);
         let mgr = EphemeralAuthManager::new(Some(base.clone()));
 
-        let observed: Arc<StdMutex<Vec<(Uuid, String, Vec<EphemeralAuthFile>)>>> =
-            Arc::new(StdMutex::new(Vec::new()));
+        type ObservedRefreshes = Vec<(Uuid, String, Vec<EphemeralAuthFile>)>;
+        let observed: Arc<StdMutex<ObservedRefreshes>> = Arc::new(StdMutex::new(Vec::new()));
         let obs_clone = Arc::clone(&observed);
         mgr.set_refresh_callback(Arc::new(move |sid, agent, files| {
             obs_clone.lock().unwrap().push((sid, agent, files));
