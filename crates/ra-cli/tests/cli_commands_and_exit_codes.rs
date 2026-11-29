@@ -436,6 +436,7 @@ fn binary_smoke_help_agents_doctor_and_invalid_cli_flags() {
 
     Command::cargo_bin("remote-agents")
         .unwrap()
+        .env("XDG_STATE_HOME", tmp.path())
         .args(["--config", cfg_path.to_str().unwrap(), "--json", "doctor"])
         .assert()
         .success()

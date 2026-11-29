@@ -328,6 +328,7 @@ fn every_daemon_response_variant_and_audit_action_roundtrips_via_postcard_and_js
                 node_version: Some("v22.0.0".into()),
                 shell: "/bin/bash".into(),
             },
+            binary_sha256: Some("cafebabe".repeat(8)),
         }),
         DaemonResponse::ShutdownAck,
         DaemonResponse::Workspace(WorkspaceInfo {

@@ -182,6 +182,8 @@ async fn openssh_transport_reports_clean_error_when_binary_missing_or_port_close
     let outcome = BootstrapOutcome {
         remote_arch: "x86_64".into(),
         uploaded_daemon: false,
+        restarted_daemon: false,
+        stale_running_sessions: None,
         daemon_version: "0.1.0".into(),
     };
     assert!(!outcome.uploaded_daemon);

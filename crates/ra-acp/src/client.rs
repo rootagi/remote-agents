@@ -1,13 +1,13 @@
 use crate::capabilities::{summarize_v1_capabilities, summarize_v2_capabilities};
 use crate::normalize::{
-    normalize_v1_permission_request, normalize_v1_session_update, normalize_v2_permission_request,
-    normalize_v2_session_update,
+    normalize_v1_config_options, normalize_v1_permission_request, normalize_v1_session_update,
+    normalize_v2_config_options, normalize_v2_permission_request, normalize_v2_session_update,
 };
 use agent_client_protocol::schema::{IndexMap, ProtocolVersion};
 use agent_client_protocol::{ByteStreams, Client, v1, v2};
 use ra_proto::{
     AcpProtocolPreference, AgentCapabilitiesSummary, BrokerLlmApi, NormalizedSessionEvent,
-    PermissionDecision, PermissionMode,
+    PermissionDecision, PermissionMode, SessionConfigOptionSummary,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -84,6 +84,15 @@ pub(crate) enum ControlCommand {
         endpoint: AcpProviderEndpoint,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    SetConfigOption {
+        config_id: String,
+        value: String,
+        reply: oneshot::Sender<Result<Vec<SessionConfigOptionSummary>, String>>,
+    },
+    SetMode {
+        mode_id: String,
+        reply: oneshot::Sender<Result<Vec<SessionConfigOptionSummary>, String>>,
+    },
     Cancel,
     Close,
 }
@@ -95,6 +104,8 @@ pub(crate) type PendingApprovalsMap =
 pub struct AcpAgentHandle {
     pub upstream_session_id: String,
     pub capabilities: AgentCapabilitiesSummary,
+    pub initial_config_options: Vec<SessionConfigOptionSummary>,
+    pub initial_mode_id: Option<String>,
     pub(crate) cmd_tx: mpsc::UnboundedSender<ControlCommand>,
     pub(crate) pending_approvals: PendingApprovalsMap,
     pub(crate) pgid: Option<i32>,
@@ -170,6 +181,47 @@ impl AcpAgentHandle {
             .map_err(|_| AcpError::ChannelClosed)?;
         match rx.await {
             Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(AcpError::Protocol(
+                agent_client_protocol::Error::internal_error().data(msg),
+            )),
+            Err(_) => Err(AcpError::ChannelClosed),
+        }
+    }
+
+    /// Set a session configuration option via ACP `session/set_config_option`.
+    pub async fn set_config_option(
+        &self,
+        config_id: String,
+        value: String,
+    ) -> Result<Vec<SessionConfigOptionSummary>, AcpError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ControlCommand::SetConfigOption {
+                config_id,
+                value,
+                reply: tx,
+            })
+            .map_err(|_| AcpError::ChannelClosed)?;
+        match rx.await {
+            Ok(Ok(options)) => Ok(options),
+            Ok(Err(msg)) => Err(AcpError::Protocol(
+                agent_client_protocol::Error::internal_error().data(msg),
+            )),
+            Err(_) => Err(AcpError::ChannelClosed),
+        }
+    }
+
+    /// Set the session mode via ACP `session/set_mode` (v1) or `session/set_config_option("mode", ...)` (v2).
+    pub async fn set_mode(
+        &self,
+        mode_id: String,
+    ) -> Result<Vec<SessionConfigOptionSummary>, AcpError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ControlCommand::SetMode { mode_id, reply: tx })
+            .map_err(|_| AcpError::ChannelClosed)?;
+        match rx.await {
+            Ok(Ok(options)) => Ok(options),
             Ok(Err(msg)) => Err(AcpError::Protocol(
                 agent_client_protocol::Error::internal_error().data(msg),
             )),
@@ -323,8 +375,17 @@ async fn spawn_with_v1(
     let (stdin, stdout, stderr_ring) = take_child_io(&mut child, &spec.command)?;
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ControlCommand>();
-    let (init_tx, init_rx) =
-        oneshot::channel::<Result<(String, AgentCapabilitiesSummary), AcpError>>();
+    let (init_tx, init_rx) = oneshot::channel::<
+        Result<
+            (
+                String,
+                AgentCapabilitiesSummary,
+                Vec<SessionConfigOptionSummary>,
+                Option<String>,
+            ),
+            AcpError,
+        >,
+    >();
     let pending_approvals: PendingApprovalsMap = Arc::new(Mutex::new(HashMap::new()));
 
     let approvals_for_req = Arc::clone(&pending_approvals);
@@ -430,23 +491,48 @@ async fn spawn_with_v1(
                 let init_resp = cx.send_request(init_req).block_task().await?;
                 let summary = summarize_v1_capabilities(&init_resp);
 
-                let session_id = if let Some(target_sid) = &resume_id {
-                    if !summary.load_session {
-                        if let Some(tx) = init_tx.take() {
-                            let _ = tx.send(Err(AcpError::UnsupportedResume(target_sid.clone())));
+                let (session_id, initial_config_options, initial_mode_id) =
+                    if let Some(target_sid) = &resume_id {
+                        if !summary.load_session {
+                            if let Some(tx) = init_tx.take() {
+                                let _ =
+                                    tx.send(Err(AcpError::UnsupportedResume(target_sid.clone())));
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
-                    }
-                    let req =
-                        v1::schema::LoadSessionRequest::new(target_sid.clone(), cwd_clone.clone())
-                            .additional_directories(extra_dirs.clone());
-                    let _ = cx.send_request(req).block_task().await?;
-                    v1::schema::SessionId::new(target_sid.clone())
-                } else {
-                    let req = v1::schema::NewSessionRequest::new(cwd_clone.clone())
+                        let req = v1::schema::LoadSessionRequest::new(
+                            target_sid.clone(),
+                            cwd_clone.clone(),
+                        )
                         .additional_directories(extra_dirs.clone());
-                    cx.send_request(req).block_task().await?.session_id
-                };
+                        let load_resp = cx.send_request(req).block_task().await?;
+                        let opts = normalize_v1_config_options(
+                            load_resp.config_options.as_deref().unwrap_or(&[]),
+                            load_resp.modes.as_ref(),
+                        );
+                        let mode_id = load_resp
+                            .modes
+                            .as_ref()
+                            .map(|m| m.current_mode_id.0.to_string());
+                        (
+                            v1::schema::SessionId::new(target_sid.clone()),
+                            opts,
+                            mode_id,
+                        )
+                    } else {
+                        let req = v1::schema::NewSessionRequest::new(cwd_clone.clone())
+                            .additional_directories(extra_dirs.clone());
+                        let new_resp = cx.send_request(req).block_task().await?;
+                        let opts = normalize_v1_config_options(
+                            new_resp.config_options.as_deref().unwrap_or(&[]),
+                            new_resp.modes.as_ref(),
+                        );
+                        let mode_id = new_resp
+                            .modes
+                            .as_ref()
+                            .map(|m| m.current_mode_id.0.to_string());
+                        (new_resp.session_id, opts, mode_id)
+                    };
                 let sid_str = session_id.0.to_string();
 
                 if summary.llm_providers {
@@ -461,7 +547,12 @@ async fn spawn_with_v1(
                 let supports_image = summary.image_prompt;
                 if let Some(tx) = init_tx.take() {
                     init_flag.store(true, Ordering::Release);
-                    let _ = tx.send(Ok((sid_str, summary)));
+                    let _ = tx.send(Ok((
+                        sid_str,
+                        summary,
+                        initial_config_options,
+                        initial_mode_id,
+                    )));
                 }
 
                 loop {
@@ -509,6 +600,45 @@ async fn spawn_with_v1(
                                 }
                             });
                         }
+                        ControlCommand::SetConfigOption {
+                            config_id,
+                            value,
+                            reply,
+                        } => {
+                            let req = v1::schema::SetSessionConfigOptionRequest::new(
+                                session_id.clone(),
+                                config_id,
+                                v1::schema::SessionConfigOptionValue::value_id(value),
+                            );
+                            let sent = cx.send_request(req);
+                            tokio::spawn(async move {
+                                match sent.block_task().await {
+                                    Ok(resp) => {
+                                        let opts =
+                                            normalize_v1_config_options(&resp.config_options, None);
+                                        let _ = reply.send(Ok(opts));
+                                    }
+                                    Err(err) => {
+                                        let _ = reply.send(Err(err.to_string()));
+                                    }
+                                }
+                            });
+                        }
+                        ControlCommand::SetMode { mode_id, reply } => {
+                            let req =
+                                v1::schema::SetSessionModeRequest::new(session_id.clone(), mode_id);
+                            let sent = cx.send_request(req);
+                            tokio::spawn(async move {
+                                match sent.block_task().await {
+                                    Ok(_) => {
+                                        let _ = reply.send(Ok(Vec::new()));
+                                    }
+                                    Err(err) => {
+                                        let _ = reply.send(Err(err.to_string()));
+                                    }
+                                }
+                            });
+                        }
                         ControlCommand::Cancel => {
                             let _ = cx.send_notification(v1::schema::CancelNotification::new(
                                 v1::schema::SessionId::new(session_id.0.clone()),
@@ -535,12 +665,14 @@ async fn spawn_with_v1(
         let _ = kill_tx.send(());
     });
 
-    let (upstream_session_id, capabilities) =
+    let (upstream_session_id, capabilities, initial_config_options, initial_mode_id) =
         init_rx.await.map_err(|_| AcpError::ChannelClosed)??;
 
     Ok(AcpAgentHandle {
         upstream_session_id,
         capabilities,
+        initial_config_options,
+        initial_mode_id,
         cmd_tx,
         pending_approvals,
         pgid,
@@ -556,8 +688,17 @@ async fn spawn_with_v2(
     let (stdin, stdout, stderr_ring) = take_child_io(&mut child, &spec.command)?;
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ControlCommand>();
-    let (init_tx, init_rx) =
-        oneshot::channel::<Result<(String, AgentCapabilitiesSummary), AcpError>>();
+    let (init_tx, init_rx) = oneshot::channel::<
+        Result<
+            (
+                String,
+                AgentCapabilitiesSummary,
+                Vec<SessionConfigOptionSummary>,
+                Option<String>,
+            ),
+            AcpError,
+        >,
+    >();
     let pending_approvals: PendingApprovalsMap = Arc::new(Mutex::new(HashMap::new()));
     let idle_waiter: Arc<Mutex<Option<oneshot::Sender<String>>>> = Arc::new(Mutex::new(None));
 
@@ -703,7 +844,8 @@ async fn spawn_with_v2(
                 }
 
                 let summary = summarize_v2_capabilities(&init_resp);
-                let active_session = if let Some(target_sid) = &resume_id {
+                let (active_session, initial_config_options) = if let Some(target_sid) = &resume_id
+                {
                     let req = v2::schema::ResumeSessionRequest::new(
                         target_sid.clone(),
                         cwd_clone.clone(),
@@ -715,11 +857,13 @@ async fn spawn_with_v2(
                             .map(Into::into)
                             .collect::<Vec<v2::schema::AbsolutePath>>(),
                     );
-                    cx.resume_session_from(req)
+                    let setup = cx
+                        .resume_session_from(req)
                         .start_session()
                         .block_task()
-                        .await?
-                        .session
+                        .await?;
+                    let opts = normalize_v2_config_options(&setup.response.config_options);
+                    (setup.session, opts)
                 } else {
                     let req = v2::schema::NewSessionRequest::new(cwd_clone.clone())
                         .additional_directories(
@@ -729,12 +873,18 @@ async fn spawn_with_v2(
                                 .map(Into::into)
                                 .collect::<Vec<v2::schema::AbsolutePath>>(),
                         );
-                    cx.build_session_from(req)
+                    let setup = cx
+                        .build_session_from(req)
                         .start_session()
                         .block_task()
-                        .await?
-                        .session
+                        .await?;
+                    let opts = normalize_v2_config_options(&setup.response.config_options);
+                    (setup.session, opts)
                 };
+                let initial_mode_id = initial_config_options
+                    .iter()
+                    .find(|o| o.category.as_deref() == Some("mode") || o.config_id == "mode")
+                    .map(|o| o.current_value.clone());
                 let sid_str = active_session.session_id().0.to_string();
 
                 if summary.llm_providers {
@@ -749,7 +899,12 @@ async fn spawn_with_v2(
                 let supports_image = summary.image_prompt;
                 if let Some(tx) = init_tx.take() {
                     init_flag.store(true, Ordering::Release);
-                    let _ = tx.send(Ok((sid_str, summary)));
+                    let _ = tx.send(Ok((
+                        sid_str,
+                        summary,
+                        initial_config_options,
+                        initial_mode_id,
+                    )));
                 }
 
                 loop {
@@ -806,6 +961,46 @@ async fn spawn_with_v2(
                                 }
                             });
                         }
+                        ControlCommand::SetConfigOption {
+                            config_id,
+                            value,
+                            reply,
+                        } => {
+                            let val = v2::schema::SessionConfigOptionValue::Id {
+                                value: v2::schema::SessionConfigValueId::new(value),
+                            };
+                            let sent = active_session.set_config_option(config_id, val);
+                            tokio::spawn(async move {
+                                match sent.block_task().await {
+                                    Ok(resp) => {
+                                        let opts =
+                                            normalize_v2_config_options(&resp.config_options);
+                                        let _ = reply.send(Ok(opts));
+                                    }
+                                    Err(err) => {
+                                        let _ = reply.send(Err(err.to_string()));
+                                    }
+                                }
+                            });
+                        }
+                        ControlCommand::SetMode { mode_id, reply } => {
+                            let val = v2::schema::SessionConfigOptionValue::Id {
+                                value: v2::schema::SessionConfigValueId::new(mode_id),
+                            };
+                            let sent = active_session.set_config_option("mode", val);
+                            tokio::spawn(async move {
+                                match sent.block_task().await {
+                                    Ok(resp) => {
+                                        let opts =
+                                            normalize_v2_config_options(&resp.config_options);
+                                        let _ = reply.send(Ok(opts));
+                                    }
+                                    Err(err) => {
+                                        let _ = reply.send(Err(err.to_string()));
+                                    }
+                                }
+                            });
+                        }
                         ControlCommand::Cancel => {
                             let _ = active_session.cancel_active_work();
                         }
@@ -837,13 +1032,17 @@ async fn spawn_with_v2(
     });
 
     match init_rx.await {
-        Ok(Ok((upstream_session_id, capabilities))) => Ok(AcpAgentHandle {
-            upstream_session_id,
-            capabilities,
-            cmd_tx,
-            pending_approvals,
-            pgid,
-        }),
+        Ok(Ok((upstream_session_id, capabilities, initial_config_options, initial_mode_id))) => {
+            Ok(AcpAgentHandle {
+                upstream_session_id,
+                capabilities,
+                initial_config_options,
+                initial_mode_id,
+                cmd_tx,
+                pending_approvals,
+                pgid,
+            })
+        }
         Ok(Err(err)) => {
             #[cfg(unix)]
             if let Some(pgid) = pgid {

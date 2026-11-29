@@ -98,6 +98,10 @@ pub struct Cli {
     #[arg(long = "no-tui", global = true)]
     pub no_tui: bool,
 
+    /// Render `--tui` in inline scrollback mode instead of fullscreen owned-screen mode
+    #[arg(long, global = true)]
+    pub inline: bool,
+
     /// Select SSH transport backend (`openssh` or `russh`)
     #[arg(long, global = true, value_enum)]
     pub ssh_backend: Option<SshBackendArg>,
@@ -363,6 +367,12 @@ pub enum AuthAction {
         agent: Option<String>,
         #[arg(long)]
         host: Option<String>,
+        /// Optional positional agent name (e.g. `remote-agents auth login codex myhost`)
+        #[arg(value_name = "AGENT")]
+        agent_pos: Option<String>,
+        /// Optional positional SSH host alias
+        #[arg(value_name = "HOST")]
+        host_pos: Option<String>,
     },
     Logout {
         #[arg(long)]

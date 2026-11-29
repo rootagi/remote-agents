@@ -6,9 +6,10 @@ pub mod sanitize;
 
 pub use error::{ProtoError, WireError, WireErrorCode};
 pub use events::{
-    AttachmentInput, NormalizedSessionEvent, PermissionDecision, PermissionMode,
-    PermissionOptionKindLite, PermissionOptionSummary, PromptAck, SequencedEvent, SessionStatus,
-    SessionSummary, ToolCallKindLite, ToolCallStatusLite,
+    AttachmentInput, AvailableCommandSummary, NormalizedSessionEvent, PermissionDecision,
+    PermissionMode, PermissionOptionKindLite, PermissionOptionSummary, PromptAck, SequencedEvent,
+    SessionConfigChoice, SessionConfigOptionSummary, SessionStatus, SessionSummary,
+    ToolCallDiffSummary, ToolCallKindLite, ToolCallStatusLite,
 };
 pub use mux::{
     ChannelKind, FrameType, MAX_ATTACHMENT_BYTES, MAX_FRAME_LEN, MAX_STREAM_CHUNK_BYTES,
@@ -18,7 +19,7 @@ pub use rpc::{
     AcpProtocolPreference, AgentCapabilitiesSummary, AgentInstallResult, AgentPreflightStatus,
     AttachMode, AttachmentRef, AttachmentRole, AuditAction, AuditEntry, AuthMode, AuthProbeResult,
     BrokerEndpointInfo, BrokerLlmApi, BrokerProviderRequest, DaemonRequest, DaemonResponse,
-    DaemonStatusInfo, HostEnvStatus, RpcEnvelope, RpcReply, SshBackendKind, WorkspaceInfo,
-    WorktreeEntry, WorktreeSpec,
+    DaemonStatusInfo, HostEnvStatus, RemoteFileMatch, RemoteGitDiffSummary, RemoteGitFileDiff,
+    RpcEnvelope, RpcReply, SshBackendKind, WorkspaceInfo, WorktreeEntry, WorktreeSpec,
 };
 pub use sanitize::sanitize_terminal_text;

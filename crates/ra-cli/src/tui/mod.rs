@@ -1,5 +1,6 @@
 pub mod app;
 pub mod input;
+pub mod remote_transport;
 pub mod render;
 
 pub use app::{PermissionModalState, ToolCallDisplay, TranscriptKind, TranscriptLine, TuiApp};

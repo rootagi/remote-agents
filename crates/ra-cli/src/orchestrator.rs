@@ -6,11 +6,8 @@ use crate::cli::{
 use crate::client::DaemonClient;
 use crate::doctor::run_doctor;
 use crate::secrets::{OsKeyringVault, SecretVault, run_secret_command};
-use crate::tui::{TuiAction, TuiApp, handle_key_event, render as render_tui};
 use crate::ui::{prompt_permission_decision, render_event};
 use anyhow::Context;
-use crossterm::event::{Event, EventStream};
-use futures_util::StreamExt;
 use ra_config::{
     AppConfig, AppPaths, HostConfig, LocalContext, ResolvedRunTarget, SecretVaultError,
     builtin_agents, resolve_agent, resolve_run_target,
@@ -24,7 +21,7 @@ use ra_ssh::{
     DaemonBootstrapper, OpenSshTransport, SshBridgeProcess, SshEndpoint, discover_hosts,
     resolve_ssh_target, shell_join_posix,
 };
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -274,6 +271,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 cli.batch,
                 cli.json,
                 use_tui,
+                cli.inline,
                 ssh_backend,
             )
             .await?;
@@ -301,6 +299,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 cli.batch,
                 cli.json,
                 use_tui,
+                cli.inline,
                 ssh_backend,
             )
             .await?;
@@ -436,6 +435,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 batch: cli.batch,
                 json_mode: cli.json,
                 use_tui,
+                inline_mode: cli.inline,
                 ssh_backend,
             };
             attach_and_interact(&cfg, client, bridge, opts).await?;
@@ -494,52 +494,25 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                     .await?;
                 print_response(&resp, cli.json)?;
             }
-            AuthAction::Login { agent, host } => {
-                let (target_host, resolved_agent) = resolve_auth_target(&cfg, &ctx, agent, host)?;
+            AuthAction::Login {
+                agent,
+                host,
+                agent_pos,
+                host_pos,
+            } => {
+                let (target_host, resolved_agent) =
+                    resolve_auth_target(&cfg, &ctx, agent.or(agent_pos), host.or(host_pos))?;
                 let (client, _bridge) =
                     connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
-                let DaemonResponse::AuthStatus(probe) = client
-                    .request(DaemonRequest::AuthStatus {
-                        agent_id: resolved_agent.id.clone(),
-                        command: resolved_agent.command,
-                        args: resolved_agent.args,
-                        env_allowlist: resolved_agent.env_allowlist,
-                    })
-                    .await?
-                else {
-                    anyhow::bail!("unexpected AuthStatus response");
-                };
-                if let Some(cmd_vec) = probe.login_command {
-                    let host_cfg = cfg.hosts.get(&target_host);
-                    let destination = host_cfg
-                        .map(|h| h.destination.as_str())
-                        .unwrap_or(target_host.as_str());
-                    let port = host_cfg.and_then(|h| h.port);
-                    let identity = host_cfg.and_then(|h| h.identity_file.as_deref());
-                    let resolved =
-                        resolve_ssh_target(&cfg.ssh.binary, destination, port, identity).await?;
-                    let transport = OpenSshTransport::new(cfg.ssh.clone());
-                    let endpoint = SshEndpoint {
-                        destination: &resolved.destination,
-                        port: Some(resolved.port),
-                        identity_file: identity,
-                        batch_mode: cli.batch,
-                    };
-                    let inner_cmd = shell_join_posix(&cmd_vec);
-                    let remote_cmd = format!("sh -lc 'exec {inner_cmd}'");
-                    if !cli.json {
-                        println!(
-                            "[auth] launching interactive login on `{target_host}`: {}",
-                            cmd_vec.join(" ")
-                        );
-                    }
-                    let code = transport.run_interactive_tty(endpoint, &remote_cmd).await?;
-                    if code != Some(0) {
-                        anyhow::bail!("remote login command exited with status {code:?}");
-                    }
-                } else {
-                    println!("{}", probe.login_hint);
-                }
+                run_remote_auth_login(
+                    &cfg,
+                    &client,
+                    &target_host,
+                    &resolved_agent,
+                    cli.batch,
+                    cli.json,
+                )
+                .await?;
             }
             AuthAction::Logout { agent, host } => {
                 let (target_host, resolved_agent) = resolve_auth_target(&cfg, &ctx, agent, host)?;
@@ -690,6 +663,7 @@ async fn run_start_flow(
     batch: bool,
     json_mode: bool,
     use_tui: bool,
+    inline_mode: bool,
     ssh_backend: SshBackendKind,
 ) -> anyhow::Result<()> {
     let explicit_agent = args.agent.clone();
@@ -787,22 +761,55 @@ async fn run_start_flow(
     ctx.workspace = Some(effective_cwd.clone());
     let _ = ctx.save(paths);
 
-    let DaemonResponse::SessionCreated(summary) = client
-        .request(DaemonRequest::SessionCreate {
-            agent_id: chosen_agent.id.clone(),
-            command: chosen_agent.command.clone(),
-            args: chosen_agent.args.clone(),
-            cwd: effective_cwd.clone(),
-            additional_directories: args.additional_dirs,
-            permission_mode: target.permission_mode,
-            extra_env: Vec::new(),
-            protocol_preference: protocol_pref,
-            requested_session_id: Some(pre_session_id),
-            auth_mode,
-            native_codex: args.native_codex,
-        })
-        .await?
-    else {
+    let create_req = |extra: Vec<String>| DaemonRequest::SessionCreate {
+        agent_id: chosen_agent.id.clone(),
+        command: chosen_agent.command.clone(),
+        args: chosen_agent.args.clone(),
+        cwd: effective_cwd.clone(),
+        additional_directories: extra,
+        permission_mode: target.permission_mode,
+        extra_env: Vec::new(),
+        protocol_preference: protocol_pref,
+        requested_session_id: Some(pre_session_id),
+        auth_mode,
+        native_codex: args.native_codex,
+    };
+
+    let created = match client
+        .request(create_req(args.additional_dirs.clone()))
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) if is_acp_auth_error(&err) => {
+            if !batch
+                && !json_mode
+                && auth_mode == AuthMode::RemoteStorage
+                && std::io::stdin().is_terminal()
+                && prompt_and_run_remote_login(
+                    cfg,
+                    &client,
+                    &target.host_alias,
+                    &chosen_agent,
+                    batch,
+                    json_mode,
+                    &err,
+                )
+                .await?
+            {
+                client.request(create_req(args.additional_dirs)).await?
+            } else {
+                return Err(enrich_auth_error(
+                    err,
+                    &chosen_agent.id,
+                    &target.host_alias,
+                    auth_mode,
+                ));
+            }
+        }
+        Err(err) => return Err(err),
+    };
+
+    let DaemonResponse::SessionCreated(summary) = created else {
         anyhow::bail!("unexpected SessionCreated response");
     };
 
@@ -827,6 +834,7 @@ async fn run_start_flow(
         batch,
         json_mode,
         use_tui,
+        inline_mode,
         ssh_backend,
     };
     attach_and_interact(cfg, client, bridge, opts).await
@@ -873,7 +881,7 @@ async fn start_broker_for_session(
     Ok(handle)
 }
 
-async fn connect_host_daemon(
+pub(crate) async fn connect_host_daemon(
     cfg: &AppConfig,
     host_alias: &str,
     batch: bool,
@@ -894,24 +902,20 @@ async fn connect_host_daemon(
         batch_mode: batch,
     };
 
-    let bridge = match ssh_backend {
+    let (outcome, bridge) = match ssh_backend {
         SshBackendKind::OpenSsh => {
             let transport = OpenSshTransport::new(cfg.ssh.clone());
             let boot = DaemonBootstrapper::new(&transport);
-            let (_outcome, bridge) = boot
-                .connect_bridge(endpoint, cfg.daemon.prefer_systemd_user)
-                .await?;
-            bridge
+            boot.connect_bridge(endpoint, cfg.daemon.prefer_systemd_user)
+                .await?
         }
         SshBackendKind::Russh => {
             #[cfg(feature = "russh-transport")]
             {
                 let transport = ra_ssh::RusshTransport::new(cfg.ssh.clone());
                 let boot = DaemonBootstrapper::new(&transport);
-                let (_outcome, bridge) = boot
-                    .connect_bridge(endpoint, cfg.daemon.prefer_systemd_user)
-                    .await?;
-                bridge
+                boot.connect_bridge(endpoint, cfg.daemon.prefer_systemd_user)
+                    .await?
             }
             #[cfg(not(feature = "russh-transport"))]
             {
@@ -922,6 +926,14 @@ async fn connect_host_daemon(
             }
         }
     };
+
+    if let Some(active) = outcome.stale_running_sessions {
+        eprintln!(
+            "[daemon] Uploaded newer remote-agentsd to `{host_alias}`, but {active} active session(s) are still running on the older daemon. Run `remote-agents daemon restart --host {host_alias} --force` when ready."
+        );
+    } else if outcome.uploaded_daemon && outcome.restarted_daemon {
+        tracing::info!(%host_alias, "upgraded and restarted remote-agentsd");
+    }
 
     let client = DaemonClient::connect_stream(bridge.stdout, bridge.stdin).await?;
     let placeholder_bridge = SshBridgeProcess {
@@ -946,6 +958,7 @@ struct AttachSessionOptions {
     batch: bool,
     json_mode: bool,
     use_tui: bool,
+    inline_mode: bool,
     ssh_backend: SshBackendKind,
 }
 
@@ -1214,18 +1227,18 @@ async fn attach_and_interact(
 
 async fn attach_and_interact_tui(
     cfg: &AppConfig,
-    mut client: Arc<DaemonClient>,
-    mut _bridge: SshBridgeProcess,
+    client: Arc<DaemonClient>,
+    bridge: SshBridgeProcess,
     opts: AttachSessionOptions,
 ) -> anyhow::Result<()> {
-    let mut app = TuiApp::new(
+    let mut telemetry = ra_tui::remote_header::RemoteTelemetry::new(
         opts.session_id,
         opts.agent_id.clone(),
         opts.host_alias.clone(),
         opts.workspace.clone(),
     );
-    app.worktree_name = opts.worktree_name.clone();
-    app.set_auth_mode(opts.auth_mode);
+    telemetry.worktree_name = opts.worktree_name.clone();
+    telemetry.auth_mode = opts.auth_mode;
 
     if let Ok(DaemonResponse::Workspace(ws)) = client
         .request(DaemonRequest::WorkspaceInspect {
@@ -1233,159 +1246,54 @@ async fn attach_and_interact_tui(
         })
         .await
     {
-        app.apply_workspace_info(&ws);
+        telemetry.git_branch = ws.git_branch;
+        telemetry.git_dirty = ws.git_dirty;
     }
 
-    let mut terminal = ratatui::init();
-    let mut term_events = EventStream::new();
-    let mut last_seen_seq = 0_u64;
-    let mut attach_mode = opts.attach_mode;
-
-    let res = 'tui_reconnect: loop {
-        let attached = client
-            .request(DaemonRequest::SessionAttach {
-                session_id: opts.session_id,
-                after_seq: last_seen_seq,
-                mode: attach_mode,
-            })
-            .await;
-
-        let DaemonResponse::SessionAttached {
-            events,
-            assigned_role,
-            ..
-        } = (match attached {
-            Ok(resp) => resp,
-            Err(err) => break 'tui_reconnect Err(err),
+    let attached = client
+        .request(DaemonRequest::SessionAttach {
+            session_id: opts.session_id,
+            after_seq: 0,
+            mode: opts.attach_mode,
         })
-        else {
-            break 'tui_reconnect Err(anyhow::anyhow!("unexpected SessionAttached response"));
-        };
+        .await?;
 
-        app.set_role(assigned_role);
-        app.set_connection_state(true, None);
-        for ev in &events {
-            if ev.seq > last_seen_seq {
-                last_seen_seq = ev.seq;
-                app.apply_session_event(ev);
-            }
-        }
-
-        if let Some(prompt) = &opts.one_shot_prompt
-            && last_seen_seq <= 1
-        {
-            let _ = send_prompt_maybe_with_attachments(
-                &client,
-                opts.session_id,
-                prompt.clone(),
-                &opts.attach_files,
-            )
-            .await;
-        }
-
-        loop {
-            if let Err(err) = terminal.draw(|f| render_tui(f, &app)) {
-                break 'tui_reconnect Err(err.into());
-            }
-            if app.should_quit {
-                let _ = client
-                    .request(DaemonRequest::SessionDetach {
-                        session_id: opts.session_id,
-                    })
-                    .await;
-                break 'tui_reconnect Ok(());
-            }
-
-            tokio::select! {
-                maybe_ev = client.next_event() => {
-                    let Some(ev) = maybe_ev else {
-                        app.set_connection_state(false, Some(1.0));
-                        break;
-                    };
-                    if ev.seq != 0 && ev.seq <= last_seen_seq {
-                        continue;
-                    }
-                    if ev.seq > last_seen_seq {
-                        last_seen_seq = ev.seq;
-                    }
-                    app.apply_session_event(&ev);
-                }
-                maybe_term = term_events.next() => {
-                    if let Some(Ok(Event::Key(key))) = maybe_term {
-                        match handle_key_event(&mut app, key) {
-                            TuiAction::None => {}
-                            TuiAction::SendPrompt(text) => {
-                                if let Err(err) = send_prompt_maybe_with_attachments(
-                                    &client,
-                                    opts.session_id,
-                                    text,
-                                    &opts.attach_files,
-                                ).await {
-                                    app.status_banner = Some(err.to_string());
-                                }
-                            }
-                            TuiAction::RespondPermission { approval_id, decision } => {
-                                let _ = client.request(DaemonRequest::SessionRespondPermission {
-                                    session_id: opts.session_id,
-                                    approval_id,
-                                    decision,
-                                }).await;
-                            }
-                            TuiAction::CancelTurn => {
-                                let _ = client.request(DaemonRequest::SessionCancel {
-                                    session_id: opts.session_id,
-                                }).await;
-                            }
-                            TuiAction::Takeover => {
-                                if client.request(DaemonRequest::SessionTakeover {
-                                    session_id: opts.session_id,
-                                }).await.is_ok() {
-                                    app.set_role(AttachmentRole::Controller);
-                                    app.status_banner = Some("Controller lease claimed".into());
-                                }
-                            }
-                            TuiAction::Detach => {
-                                let _ = client.request(DaemonRequest::SessionDetach {
-                                    session_id: opts.session_id,
-                                }).await;
-                                break 'tui_reconnect Ok(());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // SSH link lost: reconnect with exponential backoff while keeping TUI alive.
-        for attempt in 0_u32.. {
-            let delay_ms = reconnect_backoff_ms(attempt, jitter_seed(attempt));
-            app.set_connection_state(false, Some(delay_ms as f64 / 1000.0));
-            let _ = terminal.draw(|f| render_tui(f, &app));
-
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
-                maybe_term = term_events.next() => {
-                    if let Some(Ok(Event::Key(key))) = maybe_term
-                        && matches!(handle_key_event(&mut app, key), TuiAction::Detach | TuiAction::CancelTurn)
-                    {
-                        break 'tui_reconnect Ok(());
-                    }
-                }
-            }
-
-            if let Ok((new_client, new_bridge)) =
-                connect_host_daemon(cfg, &opts.host_alias, opts.batch, opts.ssh_backend).await
-            {
-                client = Arc::new(new_client);
-                _bridge = new_bridge;
-                attach_mode = AttachMode::Controller;
-                continue 'tui_reconnect;
-            }
-        }
+    let DaemonResponse::SessionAttached {
+        session,
+        events,
+        assigned_role,
+        ..
+    } = attached
+    else {
+        anyhow::bail!("unexpected response to SessionAttach: {attached:?}");
     };
 
-    ratatui::restore();
-    res
+    telemetry.role = assigned_role;
+    telemetry.session_status = session.status;
+
+    let transport = crate::tui::remote_transport::CliRemoteTransport::new(
+        cfg.clone(),
+        opts.host_alias.clone(),
+        opts.batch,
+        opts.ssh_backend,
+        client,
+        bridge,
+    );
+
+    let config = ra_tui::bridge::RemoteTuiConfig {
+        telemetry,
+        initial_events: events,
+        initial_prompt: opts.one_shot_prompt,
+        initial_attachments: opts
+            .attach_files
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect(),
+        animations_enabled: true,
+        inline_mode: opts.inline_mode,
+    };
+
+    ra_tui::bridge::run_remote_tui(config, transport).await
 }
 
 async fn send_prompt_maybe_with_attachments(
@@ -1468,9 +1376,261 @@ fn print_response(resp: &DaemonResponse, json_mode: bool) -> anyhow::Result<()> 
     Ok(())
 }
 
+async fn run_remote_auth_login(
+    cfg: &AppConfig,
+    client: &DaemonClient,
+    target_host: &str,
+    resolved_agent: &ra_config::AgentCatalogEntry,
+    batch: bool,
+    json_mode: bool,
+) -> anyhow::Result<bool> {
+    let DaemonResponse::AuthStatus(probe) = client
+        .request(DaemonRequest::AuthStatus {
+            agent_id: resolved_agent.id.clone(),
+            command: resolved_agent.command.clone(),
+            args: resolved_agent.args.clone(),
+            env_allowlist: resolved_agent.env_allowlist.clone(),
+        })
+        .await?
+    else {
+        anyhow::bail!("unexpected AuthStatus response");
+    };
+    if let Some(cmd_vec) = probe.login_command {
+        let host_cfg = cfg.hosts.get(target_host);
+        let destination = host_cfg
+            .map(|h| h.destination.as_str())
+            .unwrap_or(target_host);
+        let port = host_cfg.and_then(|h| h.port);
+        let identity = host_cfg.and_then(|h| h.identity_file.as_deref());
+        let resolved = resolve_ssh_target(&cfg.ssh.binary, destination, port, identity).await?;
+        let transport = OpenSshTransport::new(cfg.ssh.clone());
+        let endpoint = SshEndpoint {
+            destination: &resolved.destination,
+            port: Some(resolved.port),
+            identity_file: identity,
+            batch_mode: batch,
+        };
+        let (effective_cmd, local_forwards) = plan_remote_login_command(
+            &resolved_agent.id,
+            &cmd_vec,
+            has_local_desktop_browser(),
+            is_local_port_free(1455),
+        );
+        let remote_cmd = build_remote_login_shell_command(&resolved_agent.id, &effective_cmd);
+        if !json_mode {
+            if !local_forwards.is_empty() {
+                println!(
+                    "[auth] launching browser OAuth login on `{target_host}` with SSH tunnel {} ({})",
+                    local_forwards.join(", "),
+                    effective_cmd.join(" ")
+                );
+            } else {
+                println!(
+                    "[auth] launching interactive login on `{target_host}`: {}",
+                    effective_cmd.join(" ")
+                );
+            }
+        }
+        let code = transport
+            .run_interactive_tty_with_forwards(endpoint, &local_forwards, &remote_cmd)
+            .await?;
+        if code != Some(0) {
+            anyhow::bail!("remote login command exited with status {code:?}");
+        }
+        Ok(true)
+    } else {
+        println!("{}", probe.login_hint);
+        Ok(false)
+    }
+}
+
+fn has_local_desktop_browser() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+}
+
+fn is_local_port_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// Choose the remote login argv and SSH `-L` forwards for `agent_id`.
+///
+/// For Codex, when a local desktop session is available and local port 1455 is free,
+/// use normal `codex login` with `-L 127.0.0.1:1455:127.0.0.1:1455` so the user can
+/// authenticate in their local browser; otherwise fall back to `codex login --device-auth`.
+fn plan_remote_login_command(
+    agent_id: &str,
+    cmd_vec: &[String],
+    desktop_available: bool,
+    port_1455_free: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut cmd = cmd_vec.to_vec();
+    if agent_id != "codex" {
+        return (cmd, Vec::new());
+    }
+    if desktop_available && port_1455_free {
+        cmd.retain(|arg| arg != "--device-auth");
+        return (cmd, vec!["127.0.0.1:1455:127.0.0.1:1455".to_string()]);
+    }
+    if !cmd.iter().any(|arg| arg == "--device-auth") {
+        cmd.push("--device-auth".to_string());
+    }
+    (cmd, Vec::new())
+}
+
+fn build_remote_login_shell_command(agent_id: &str, cmd_vec: &[String]) -> String {
+    let Some(bin) = cmd_vec.first() else {
+        return "sh -lc 'exit 127'".to_string();
+    };
+    if bin.contains('/') {
+        let inner = shell_join_posix(cmd_vec);
+        let arg = shell_join_posix(&[format!("exec {inner}")]);
+        return format!("sh -lc {arg}");
+    }
+    let mut argv = Vec::with_capacity(cmd_vec.len() + 2);
+    argv.push("_".to_string());
+    argv.push(bin.clone());
+    argv.push(agent_id.to_string());
+    argv.extend(cmd_vec[1..].iter().cloned());
+    let quoted_argv = shell_join_posix(&argv);
+    let script = r#"bin_name="$1"; agent_id="$2"; shift 2; resolved=$(command -v "$bin_name" 2>/dev/null || true); if [ -z "$resolved" ]; then for c in "$HOME/.local/share/remote-agents/agents/$agent_id/node_modules/.bin/$bin_name" "$HOME/.local/bin/$bin_name" "$HOME/.npm/_npx"/*/node_modules/.bin/"$bin_name"; do if [ -x "$c" ]; then resolved="$c"; break; fi; done; fi; if [ -n "$resolved" ]; then exec "$resolved" "$@"; elif command -v npx >/dev/null 2>&1 && [ "$agent_id" = "codex" ]; then exec npx -y @openai/codex "$@"; elif command -v npx >/dev/null 2>&1 && [ "$agent_id" = "claude" ]; then exec npx -y @anthropic-ai/claude-code "$@"; elif command -v npx >/dev/null 2>&1 && [ "$agent_id" = "gemini" ]; then exec npx -y @google/gemini-cli "$@"; else exec "$bin_name" "$@"; fi"#;
+    format!("sh -lc '{script}' {quoted_argv}")
+}
+
+fn is_acp_auth_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("authentication required")
+        || msg.contains("refresh token was revoked")
+        || msg.contains("please log out and sign in again")
+        || msg.contains("you have been logged out")
+        || msg.contains("not authenticated")
+}
+
+fn enrich_auth_error(
+    err: anyhow::Error,
+    agent_id: &str,
+    host_alias: &str,
+    auth_mode: AuthMode,
+) -> anyhow::Error {
+    let base = format!("{err:#}");
+    let hint = match auth_mode {
+        AuthMode::RemoteStorage => format!(
+            "Remote `{agent_id}` on `{host_alias}` is not signed in (local CLI logins do not authenticate remote hosts).\nRun: remote-agents auth login {agent_id} {host_alias}\nOr pass --auth-mode local-broker with a key saved in `remote-agents secret set <provider>`."
+        ),
+        AuthMode::LocalBroker => format!(
+            "Remote `{agent_id}` on `{host_alias}` rejected credentials under Model B (`local-broker`).\nVerify your local keyring entry (`remote-agents secret status`) or run `remote-agents auth login {agent_id} {host_alias}`."
+        ),
+    };
+    anyhow::anyhow!("{base}\n\n{hint}")
+}
+
+async fn prompt_and_run_remote_login(
+    cfg: &AppConfig,
+    client: &DaemonClient,
+    host_alias: &str,
+    agent: &ra_config::AgentCatalogEntry,
+    batch: bool,
+    json_mode: bool,
+    err: &anyhow::Error,
+) -> anyhow::Result<bool> {
+    eprintln!(
+        "[auth] Remote `{}` on `{host_alias}` needs sign-in ({err:#}).",
+        agent.id
+    );
+    eprintln!(
+        "[auth] Note: signing into `{}` locally does not authenticate `{host_alias}`.",
+        agent.id
+    );
+    eprint!("[auth] Launch interactive remote login on `{host_alias}` now? [Y/n] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    let normalized = answer.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "y" || normalized == "yes" {
+        return run_remote_auth_login(cfg, client, host_alias, agent, batch, json_mode).await;
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_remote_login_shell_command_with_npx_and_local_fallbacks() {
+        let cmd = vec![
+            "codex".to_string(),
+            "login".to_string(),
+            "--device-auth".to_string(),
+        ];
+        let sh = build_remote_login_shell_command("codex", &cmd);
+        assert!(sh.contains(".npm/_npx"));
+        assert!(sh.contains("@openai/codex"));
+        assert!(sh.contains("'_' 'codex' 'codex' 'login' '--device-auth'"));
+
+        let abs = vec![
+            "/home/quest/.npm/_npx/123/node_modules/.bin/codex".to_string(),
+            "login".to_string(),
+            "--device-auth".to_string(),
+        ];
+        let sh_abs = build_remote_login_shell_command("codex", &abs);
+        assert!(sh_abs.starts_with("sh -lc "));
+        assert!(sh_abs.contains("/home/quest/.npm/_npx/123/node_modules/.bin/codex"));
+    }
+
+    #[test]
+    fn detects_and_explains_remote_acp_auth_failures() {
+        assert!(is_acp_auth_error(&anyhow::anyhow!(
+            "AgentUnavailable: ACP protocol error: Authentication required"
+        )));
+        assert!(is_acp_auth_error(&anyhow::anyhow!(
+            "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again."
+        )));
+        assert!(!is_acp_auth_error(&anyhow::anyhow!("connection timed out")));
+
+        let enriched = enrich_auth_error(
+            anyhow::anyhow!("Authentication required"),
+            "codex",
+            "local-quest",
+            AuthMode::RemoteStorage,
+        )
+        .to_string();
+        assert!(enriched.contains("remote-agents auth login codex local-quest"));
+        assert!(enriched.contains("--auth-mode local-broker"));
+    }
+
+    #[test]
+    fn plans_codex_browser_oauth_tunnel_or_headless_device_auth_fallback() {
+        let base = vec![
+            "codex".to_string(),
+            "login".to_string(),
+            "--device-auth".to_string(),
+        ];
+
+        // Desktop + free port 1455 -> strips --device-auth and forwards 127.0.0.1:1455
+        let (cmd, fwds) = plan_remote_login_command("codex", &base, true, true);
+        assert_eq!(cmd, vec!["codex", "login"]);
+        assert_eq!(fwds, vec!["127.0.0.1:1455:127.0.0.1:1455"]);
+
+        // Headless -> keeps/adds --device-auth and omits port forward
+        let no_flag = vec!["codex".to_string(), "login".to_string()];
+        let (cmd_headless, fwds_headless) =
+            plan_remote_login_command("codex", &no_flag, false, true);
+        assert_eq!(cmd_headless, vec!["codex", "login", "--device-auth"]);
+        assert!(fwds_headless.is_empty());
+
+        // Port 1455 busy -> falls back to --device-auth
+        let (cmd_busy, fwds_busy) = plan_remote_login_command("codex", &no_flag, true, false);
+        assert_eq!(cmd_busy, vec!["codex", "login", "--device-auth"]);
+        assert!(fwds_busy.is_empty());
+    }
 
     #[test]
     fn backoff_scales_and_caps_with_twenty_percent_jitter() {

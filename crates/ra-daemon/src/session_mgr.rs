@@ -13,9 +13,10 @@ use ra_config::builtin_agents;
 use ra_proto::{
     AcpProtocolPreference, AgentPreflightStatus, AttachMode, AttachmentRef, AttachmentRole,
     AuditAction, AuthMode, MuxFrame, NormalizedSessionEvent, PermissionDecision, PermissionMode,
-    PromptAck, SequencedEvent, SessionStatus, SessionSummary, WireError, WireErrorCode,
+    PromptAck, SequencedEvent, SessionConfigOptionSummary, SessionStatus, SessionSummary,
+    WireError, WireErrorCode,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -25,6 +26,8 @@ struct LiveSession {
     handle: AcpAgentHandle,
     event_tx: mpsc::UnboundedSender<NormalizedSessionEvent>,
     tx: broadcast::Sender<SequencedEvent>,
+    config_options: Mutex<Vec<SessionConfigOptionSummary>>,
+    pending_prompt_echoes: Mutex<VecDeque<String>>,
 }
 
 #[derive(Default)]
@@ -304,6 +307,24 @@ impl SessionManager {
                 cwd: ws.canonical_path.clone(),
             },
         );
+        if !handle.initial_config_options.is_empty() {
+            let _ = self.store.append_event(
+                ra_session_id,
+                now,
+                NormalizedSessionEvent::ConfigOptionsUpdated {
+                    options: handle.initial_config_options.clone(),
+                },
+            );
+        }
+        if let Some(mode_id) = &handle.initial_mode_id {
+            let _ = self.store.append_event(
+                ra_session_id,
+                now,
+                NormalizedSessionEvent::CurrentModeUpdated {
+                    mode_id: mode_id.clone(),
+                },
+            );
+        }
 
         {
             let mut locks = self.locks.lock().await;
@@ -444,8 +465,26 @@ impl SessionManager {
             let _ = bcast_tx.send(seq_ev);
         }
 
+        let initial_options = handle.initial_config_options.clone();
+        let initial_mode = handle.initial_mode_id.clone();
         self.register_live_session(session_id, handle, event_tx, bcast_tx, event_rx)
             .await;
+        if !initial_options.is_empty() {
+            self.emit_session_event(
+                session_id,
+                NormalizedSessionEvent::ConfigOptionsUpdated {
+                    options: initial_options,
+                },
+            )
+            .await;
+        }
+        if let Some(mode_id) = initial_mode {
+            self.emit_session_event(
+                session_id,
+                NormalizedSessionEvent::CurrentModeUpdated { mode_id },
+            )
+            .await;
+        }
 
         let _ = self.audit.record(
             &client_id.to_string(),
@@ -465,12 +504,18 @@ impl SessionManager {
         bcast_tx: broadcast::Sender<SequencedEvent>,
         mut event_rx: mpsc::UnboundedReceiver<NormalizedSessionEvent>,
     ) {
+        let initial_options = handle.initial_config_options.clone();
         let live = Arc::new(LiveSession {
             handle,
             event_tx,
             tx: bcast_tx.clone(),
+            config_options: Mutex::new(initial_options),
+            pending_prompt_echoes: Mutex::new(VecDeque::new()),
         });
-        self.live.lock().await.insert(ra_session_id, live);
+        self.live
+            .lock()
+            .await
+            .insert(ra_session_id, Arc::clone(&live));
 
         let store = Arc::clone(&self.store);
         let live_map = Arc::clone(&self.live);
@@ -478,6 +523,25 @@ impl SessionManager {
             while let Some(ev) = event_rx.recv().await {
                 let ts = now_ms();
                 match &ev {
+                    NormalizedSessionEvent::UserMessage { text } => {
+                        let mut echoes = live.pending_prompt_echoes.lock().await;
+                        if let Some(front) = echoes.front_mut() {
+                            if *front == *text || front.trim() == text.trim() {
+                                echoes.pop_front();
+                                continue;
+                            } else if let Some(rest) = front.strip_prefix(text.as_str()) {
+                                if rest.is_empty() {
+                                    echoes.pop_front();
+                                } else {
+                                    *front = rest.to_string();
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    NormalizedSessionEvent::ConfigOptionsUpdated { options } => {
+                        *live.config_options.lock().await = options.clone();
+                    }
                     NormalizedSessionEvent::PermissionRequested {
                         approval_id, title, ..
                     } => {
@@ -492,9 +556,11 @@ impl SessionManager {
                     }
                     NormalizedSessionEvent::TurnCompleted { .. }
                     | NormalizedSessionEvent::AuthRequired { .. } => {
+                        live.pending_prompt_echoes.lock().await.clear();
                         let _ = store.update_status(ra_session_id, SessionStatus::Idle, ts);
                     }
                     NormalizedSessionEvent::AgentExited { .. } => {
+                        live.pending_prompt_echoes.lock().await.clear();
                         let _ = store.update_status(ra_session_id, SessionStatus::Failed, ts);
                         live_map.lock().await.remove(&ra_session_id);
                     }
@@ -511,6 +577,18 @@ impl SessionManager {
         self.store
             .list_sessions(include_closed)
             .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))
+    }
+
+    pub fn get_session_summary(&self, session_id: Uuid) -> Result<SessionSummary, WireError> {
+        self.store
+            .get_session(session_id)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                WireError::new(
+                    WireErrorCode::NotFound,
+                    format!("unknown session {session_id}"),
+                )
+            })
     }
 
     pub async fn attach(
@@ -540,17 +618,29 @@ impl SessionManager {
                 )
             })?;
 
-        let events = self
+        let mut events = self
             .store
             .events_after(session_id, after_seq)
             .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?;
 
-        let rx = self
-            .live
-            .lock()
-            .await
-            .get(&session_id)
-            .map(|l| l.tx.subscribe());
+        let live_opt = self.live.lock().await.get(&session_id).cloned();
+        let rx = live_opt.as_ref().map(|l| l.tx.subscribe());
+        if let Some(live) = &live_opt {
+            let has_cfg = events
+                .iter()
+                .any(|e| matches!(e.event, NormalizedSessionEvent::ConfigOptionsUpdated { .. }));
+            if !has_cfg {
+                let cached = live.config_options.lock().await.clone();
+                if !cached.is_empty() {
+                    events.push(SequencedEvent {
+                        session_id,
+                        seq: 0,
+                        timestamp_ms: now_ms(),
+                        event: NormalizedSessionEvent::ConfigOptionsUpdated { options: cached },
+                    });
+                }
+            }
+        }
 
         let (assigned_role, controller_id, evicted_controller, acquired_new) = {
             let mut locks = self.locks.lock().await;
@@ -834,6 +924,10 @@ impl SessionManager {
             )
             .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?;
         let _ = live.tx.send(ack_ev.clone());
+        live.pending_prompt_echoes
+            .lock()
+            .await
+            .push_back(text.clone());
 
         tokio::spawn(async move {
             let result = if acp_attachments.is_empty() {
@@ -877,6 +971,76 @@ impl SessionManager {
             .ok_or_else(|| WireError::new(WireErrorCode::NotFound, "session not active"))?;
         live.handle.cancel();
         Ok(())
+    }
+
+    pub async fn set_config_option(
+        &self,
+        client_id: Uuid,
+        session_id: Uuid,
+        config_id: String,
+        value: String,
+    ) -> Result<Vec<SessionConfigOptionSummary>, WireError> {
+        self.ensure_controller(session_id, client_id).await?;
+        let live = self
+            .live
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| WireError::new(WireErrorCode::NotFound, "session not active"))?;
+        let options = live
+            .handle
+            .set_config_option(config_id, value)
+            .await
+            .map_err(map_acp_error)?;
+        if !options.is_empty() {
+            *live.config_options.lock().await = options.clone();
+            self.emit_session_event(
+                session_id,
+                NormalizedSessionEvent::ConfigOptionsUpdated {
+                    options: options.clone(),
+                },
+            )
+            .await;
+        }
+        Ok(options)
+    }
+
+    pub async fn set_mode(
+        &self,
+        client_id: Uuid,
+        session_id: Uuid,
+        mode_id: String,
+    ) -> Result<Vec<SessionConfigOptionSummary>, WireError> {
+        self.ensure_controller(session_id, client_id).await?;
+        let live = self
+            .live
+            .lock()
+            .await
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| WireError::new(WireErrorCode::NotFound, "session not active"))?;
+        let options = live
+            .handle
+            .set_mode(mode_id.clone())
+            .await
+            .map_err(map_acp_error)?;
+        self.emit_session_event(
+            session_id,
+            NormalizedSessionEvent::CurrentModeUpdated { mode_id },
+        )
+        .await;
+        if !options.is_empty() {
+            *live.config_options.lock().await = options.clone();
+            self.emit_session_event(
+                session_id,
+                NormalizedSessionEvent::ConfigOptionsUpdated {
+                    options: options.clone(),
+                },
+            )
+            .await;
+        }
+        Ok(options)
     }
 
     pub async fn respond_permission(

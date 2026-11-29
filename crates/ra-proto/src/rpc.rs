@@ -1,6 +1,7 @@
 use crate::error::WireError;
 use crate::events::{
-    PermissionDecision, PermissionMode, PromptAck, SequencedEvent, SessionSummary,
+    PermissionDecision, PermissionMode, PromptAck, SequencedEvent, SessionConfigOptionSummary,
+    SessionSummary,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -296,6 +297,60 @@ pub enum DaemonRequest {
         session_id: Uuid,
         providers: Vec<BrokerProviderRequest>,
     },
+    WorkspaceFileSearch {
+        session_id: Uuid,
+        query: String,
+        limit: usize,
+    },
+    WorkspaceGitDiff {
+        session_id: Uuid,
+        #[serde(default)]
+        path: Option<String>,
+    },
+    AuditTail {
+        #[serde(default)]
+        session_id: Option<Uuid>,
+        limit: usize,
+    },
+    SessionSetConfigOption {
+        session_id: Uuid,
+        config_id: String,
+        value: String,
+    },
+    SessionSetMode {
+        session_id: Uuid,
+        mode_id: String,
+    },
+}
+
+/// Fuzzy file match returned by `WorkspaceFileSearch` inside a remote workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteFileMatch {
+    pub path: String,
+    pub score: i32,
+    #[serde(default)]
+    pub indices: Option<Vec<usize>>,
+}
+
+/// Per-file diff entry returned by `WorkspaceGitDiff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteGitFileDiff {
+    pub path: String,
+    pub status: String,
+    pub added: u32,
+    pub removed: u32,
+    pub unified_diff: String,
+}
+
+/// Aggregated Git status and unified diffs for a remote session workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteGitDiffSummary {
+    #[serde(default)]
+    pub branch: Option<String>,
+    pub changed_files: u32,
+    pub added: u32,
+    pub removed: u32,
+    pub files: Vec<RemoteGitFileDiff>,
 }
 
 /// Enveloped request paired with a correlation ID on channel 0.
@@ -353,6 +408,14 @@ pub enum DaemonResponse {
         session_id: Uuid,
         endpoints: Vec<BrokerEndpointInfo>,
     },
+    WorkspaceFileSearchResult {
+        matches: Vec<RemoteFileMatch>,
+    },
+    WorkspaceGitDiffResult(RemoteGitDiffSummary),
+    AuditTailResult(Vec<AuditEntry>),
+    SessionConfigOptions {
+        options: Vec<SessionConfigOptionSummary>,
+    },
     Ack,
 }
 
@@ -367,6 +430,8 @@ pub struct DaemonStatusInfo {
     pub socket_path: String,
     pub active_sessions: usize,
     pub env_status: HostEnvStatus,
+    #[serde(default)]
+    pub binary_sha256: Option<String>,
 }
 
 /// Linux user-session persistence and runtime diagnostics.

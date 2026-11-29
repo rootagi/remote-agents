@@ -5,6 +5,7 @@ members = [
     "crates/ra-ssh",
     "crates/ra-acp",
     "crates/ra-daemon",
+    "crates/ra-tui",
     "crates/ra-cli",
 ]
 exclude = ["fuzz"]
@@ -13,7 +14,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89.0"
+rust-version = "1.98.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/remote-agents/remote-agents"
 
@@ -22,6 +23,7 @@ ra-proto = { path = "crates/ra-proto" }
 ra-config = { path = "crates/ra-config" }
 ra-ssh = { path = "crates/ra-ssh" }
 ra-acp = { path = "crates/ra-acp" }
+ra-tui = { path = "crates/ra-tui" }
 
 agent-client-protocol = { version = "5.6.1", default-features = false, features = ["unstable_protocol_v2", "unstable_llm_providers"] }
 agent-client-protocol-schema = { version = "1.22.0", default-features = false, features = ["unstable_protocol_v2", "unstable_llm_providers"] }
@@ -45,7 +47,17 @@ keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync
 postcard = { version = "1.1", features = ["alloc"] }
 predicates = "3"
 proptest = "1.6"
-ratatui = { version = "0.30", default-features = false, features = ["all-widgets", "crossterm_0_29", "layout-cache", "macros", "underline-color"] }
+ratatui = { version = "0.30.2", default-features = false, features = [
+    "all-widgets",
+    "crossterm_0_29",
+    "layout-cache",
+    "macros",
+    "scrolling-regions",
+    "underline-color",
+    "unstable-backend-writer",
+    "unstable-rendered-line-info",
+    "unstable-widget-ref",
+] }
 rpassword = "7"
 rusqlite = { version = "0.43", features = ["bundled"] }
 russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }

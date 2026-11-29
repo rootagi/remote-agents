@@ -280,8 +280,9 @@ fn normalize_v1_session_updates_cover_all_variants_and_sanitize() {
     ));
     if let Some(ev) = normalize_v1_session_update(&mode) {
         match ev {
-            NormalizedSessionEvent::Notice { message, .. } => {
-                assert!(sanitize_terminal_text(&message).contains("plan"));
+            NormalizedSessionEvent::CurrentModeUpdated { mode_id } => {
+                assert!(!mode_id.contains('\x1b'));
+                assert!(mode_id.contains("plan"));
             }
             other => panic!("unexpected mode event: {other:?}"),
         }
@@ -305,7 +306,14 @@ fn normalize_v1_session_updates_cover_all_variants_and_sanitize() {
 
     let usage = v1::schema::SessionUpdate::UsageUpdate(v1::schema::UsageUpdate::new(4096, 128000));
     if let Some(ev) = normalize_v1_session_update(&usage) {
-        assert!(matches!(ev, NormalizedSessionEvent::Notice { .. }));
+        assert!(matches!(
+            ev,
+            NormalizedSessionEvent::UsageUpdated {
+                used_tokens: 4096,
+                context_size: 128000,
+                ..
+            }
+        ));
     }
 }
 
@@ -419,8 +427,68 @@ fn normalize_v2_session_updates_cover_all_variants_and_sanitize() {
 
     let usage = v2::schema::SessionUpdate::UsageUpdate(v2::schema::UsageUpdate::new(9001, 200000));
     if let Some(ev) = normalize_v2_session_update(&usage) {
-        assert!(matches!(ev, NormalizedSessionEvent::Notice { .. }));
+        assert!(matches!(
+            ev,
+            NormalizedSessionEvent::UsageUpdated {
+                used_tokens: 9001,
+                context_size: 200000,
+                ..
+            }
+        ));
     }
+
+    // 6. ConfigOptionUpdate (v2)
+    let v2_cfg =
+        v2::schema::SessionUpdate::ConfigOptionUpdate(v2::schema::ConfigOptionUpdate::new(vec![
+            v2::schema::SessionConfigOption::select(
+                "model",
+                "Model",
+                "gpt-5.4",
+                vec![
+                    v2::schema::SessionConfigSelectOption::new("gpt-5.4", "GPT-5.4")
+                        .description("Latest flagship"),
+                    v2::schema::SessionConfigSelectOption::new("gpt-5.3-codex", "GPT-5.3 Codex"),
+                ],
+            )
+            .category(v2::schema::SessionConfigOptionCategory::Model),
+        ]));
+    match normalize_v2_session_update(&v2_cfg).expect("v2 config_option_update") {
+        NormalizedSessionEvent::ConfigOptionsUpdated { options } => {
+            assert_eq!(options.len(), 1);
+            assert_eq!(options[0].config_id, "model");
+            assert_eq!(options[0].category.as_deref(), Some("model"));
+            assert_eq!(options[0].current_value, "gpt-5.4");
+            assert_eq!(options[0].choices.len(), 2);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // 7. v1 normalize_v1_config_options synthesizes mode option from SessionModeState
+    let modes = v1::schema::SessionModeState::new(
+        "ask",
+        vec![
+            v1::schema::SessionMode::new("ask", "Ask"),
+            v1::schema::SessionMode::new("plan", "Plan"),
+        ],
+    );
+    let v1_opts = ra_acp::normalize::normalize_v1_config_options(
+        &[v1::schema::SessionConfigOption::select(
+            "reasoning_effort",
+            "Reasoning Effort",
+            "high",
+            vec![
+                v1::schema::SessionConfigSelectOption::new("medium", "Medium"),
+                v1::schema::SessionConfigSelectOption::new("high", "High"),
+            ],
+        )
+        .category(v1::schema::SessionConfigOptionCategory::ThoughtLevel)],
+        Some(&modes),
+    );
+    assert_eq!(v1_opts.len(), 2);
+    assert_eq!(v1_opts[0].category.as_deref(), Some("thought_level"));
+    assert_eq!(v1_opts[1].config_id, "mode");
+    assert_eq!(v1_opts[1].current_value, "ask");
+    assert_eq!(v1_opts[1].choices.len(), 2);
 }
 
 #[test]

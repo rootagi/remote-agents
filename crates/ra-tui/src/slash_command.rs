@@ -1,0 +1,190 @@
+use strum::IntoEnumIterator;
+use strum_macros::AsRefStr;
+use strum_macros::EnumIter;
+use strum_macros::EnumString;
+use strum_macros::IntoStaticStr;
+
+/// Built-in slash commands available in `ra-tui`.
+///
+/// Order controls default presentation order in the `/command` popup.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, EnumIter, AsRefStr, IntoStaticStr,
+)]
+#[strum(serialize_all = "kebab-case")]
+pub enum SlashCommand {
+    Sessions,
+    Hosts,
+    Diff,
+    Plan,
+    Model,
+    Reasoning,
+    Mode,
+    Usage,
+    Takeover,
+    Readonly,
+    Worktree,
+    Attach,
+    Secret,
+    Auth,
+    Audit,
+    Transcript,
+    Copy,
+    Status,
+    Clear,
+    Detach,
+    Quit,
+    Exit,
+}
+
+impl SlashCommand {
+    /// User-visible description shown in the `/command` popup.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Sessions => "switch or inspect sessions across remote hosts (Ctrl+S)",
+            Self::Hosts => "list configured SSH hosts and connection status",
+            Self::Diff => "inspect remote git status and unified diff over SSH (Ctrl+G)",
+            Self::Plan => "show the current agent execution plan and steps",
+            Self::Model => "switch the active agent model or reasoning effort",
+            Self::Reasoning => "choose reasoning effort level (alias: /effort)",
+            Self::Mode => "switch agent approval or collaboration mode",
+            Self::Usage => "show model, context window bar, token breakdown, and rate limits",
+            Self::Takeover => "acquire the [Controller] write lock on this session",
+            Self::Readonly => "step down to [ReadOnly] observer mode",
+            Self::Worktree => "inspect the active remote git worktree and branch",
+            Self::Attach => "upload a local file or image to the remote session",
+            Self::Secret => "enter or update a Model B credential in the local OS keyring",
+            Self::Auth => "show Model A / Model B broker authentication status",
+            Self::Audit => "view recent remote daemon audit log entries",
+            Self::Transcript => "open the full scrollable transcript viewer (Ctrl+T)",
+            Self::Copy => "copy the last assistant response to clipboard / OSC 52",
+            Self::Status => "show remote session telemetry, SSH status, and token usage",
+            Self::Clear => "clear the visible viewport",
+            Self::Detach => "detach cleanly while keeping the remote session running",
+            Self::Quit | Self::Exit => "detach and exit ra-tui",
+        }
+    }
+
+    /// Command name without the leading '/'.
+    pub fn command(self) -> &'static str {
+        self.into()
+    }
+
+    /// Whether this command accepts inline arguments after a space (e.g. `/attach ./img.png`).
+    pub fn supports_inline_args(self) -> bool {
+        matches!(
+            self,
+            Self::Model
+                | Self::Reasoning
+                | Self::Mode
+                | Self::Attach
+                | Self::Secret
+                | Self::Sessions
+                | Self::Audit
+                | Self::Diff
+        )
+    }
+
+    /// Whether this command can run while an agent turn is in progress.
+    pub fn available_during_task(self) -> bool {
+        matches!(
+            self,
+            Self::Sessions
+                | Self::Hosts
+                | Self::Diff
+                | Self::Plan
+                | Self::Takeover
+                | Self::Readonly
+                | Self::Worktree
+                | Self::Secret
+                | Self::Auth
+                | Self::Audit
+                | Self::Transcript
+                | Self::Copy
+                | Self::Usage
+                | Self::Status
+                | Self::Clear
+                | Self::Detach
+                | Self::Quit
+                | Self::Exit
+        )
+    }
+
+    /// Whether this command can run while attached as `[ReadOnly]`.
+    pub fn allowed_in_readonly(self) -> bool {
+        matches!(
+            self,
+            Self::Sessions
+                | Self::Hosts
+                | Self::Diff
+                | Self::Plan
+                | Self::Takeover
+                | Self::Readonly
+                | Self::Worktree
+                | Self::Auth
+                | Self::Audit
+                | Self::Transcript
+                | Self::Copy
+                | Self::Usage
+                | Self::Status
+                | Self::Clear
+                | Self::Detach
+                | Self::Quit
+                | Self::Exit
+        )
+    }
+
+    /// Whether this command appears in the default popup list without an exact query.
+    pub fn is_visible(self) -> bool {
+        !matches!(self, Self::Exit)
+    }
+}
+
+/// Return all built-in slash commands in presentation order.
+pub fn built_in_slash_commands() -> Vec<(&'static str, SlashCommand)> {
+    SlashCommand::iter().map(|c| (c.command(), c)).collect()
+}
+
+/// Parse a leading `/command [args...]` input into a built-in command and optional argument string.
+pub fn parse_builtin_slash_command(input: &str) -> Option<(SlashCommand, &str)> {
+    let trimmed = input.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let (name, args) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+        None => (rest, ""),
+    };
+    let cmd = match name {
+        "effort" => SlashCommand::Reasoning,
+        other => other.parse::<SlashCommand>().ok()?,
+    };
+    Some((cmd, args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_builtin_commands_with_and_without_args() {
+        assert_eq!(
+            parse_builtin_slash_command("/diff"),
+            Some((SlashCommand::Diff, ""))
+        );
+        assert_eq!(
+            parse_builtin_slash_command("/attach ./shot.png"),
+            Some((SlashCommand::Attach, "./shot.png"))
+        );
+        assert_eq!(
+            parse_builtin_slash_command("/exit"),
+            Some((SlashCommand::Exit, ""))
+        );
+        assert_eq!(parse_builtin_slash_command("hello"), None);
+    }
+
+    #[test]
+    fn readonly_allows_takeover_and_blocks_attach() {
+        assert!(SlashCommand::Takeover.allowed_in_readonly());
+        assert!(SlashCommand::Diff.allowed_in_readonly());
+        assert!(!SlashCommand::Attach.allowed_in_readonly());
+        assert!(!SlashCommand::Model.allowed_in_readonly());
+    }
+}

@@ -226,8 +226,11 @@ fn parse_linux_arch_supports_x86_64_and_aarch64_aliases() {
     }
 }
 
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn bootstrapper_skips_upload_when_daemon_version_matches() {
+    let _guard = ENV_LOCK.lock().await;
     let expected_ver = env!("CARGO_PKG_VERSION");
     let mock = MockTransport::new(vec![
         Ok(SshCaptureOutput {
@@ -263,6 +266,7 @@ async fn bootstrapper_skips_upload_when_daemon_version_matches() {
 
 #[tokio::test]
 async fn bootstrapper_uploads_daemon_via_stdin_with_sha256_check_when_missing() {
+    let _guard = ENV_LOCK.lock().await;
     let dir = tempdir().unwrap();
     let fake_bin = dir.path().join("remote-agentsd");
     let bin_bytes = b"#!/bin/sh\necho fake-daemon\n";
@@ -319,6 +323,7 @@ async fn bootstrapper_uploads_daemon_via_stdin_with_sha256_check_when_missing() 
 
 #[tokio::test]
 async fn bootstrapper_propagates_remote_start_failure() {
+    let _guard = ENV_LOCK.lock().await;
     let expected_ver = env!("CARGO_PKG_VERSION");
     let mock = MockTransport::new(vec![
         Ok(SshCaptureOutput {
@@ -345,4 +350,119 @@ async fn bootstrapper_propagates_remote_start_failure() {
     assert!(matches!(err, BootstrapError::RemoteInstall(_)));
 
     let _ = SshConfig::default();
+}
+
+#[tokio::test]
+async fn bootstrapper_auto_upgrades_on_sha256_mismatch_and_restarts_only_when_idle() {
+    let _guard = ENV_LOCK.lock().await;
+    use ra_ssh::OpenSshTransport;
+
+    let dir = tempdir().unwrap();
+    let fake_bin = dir.path().join("remote-agentsd");
+    let bin_bytes = b"#!/bin/sh\necho upgraded-daemon-v2\n";
+    std::fs::write(&fake_bin, bin_bytes).unwrap();
+    let old_sha = "0".repeat(64);
+    let expected_ver = env!("CARGO_PKG_VERSION");
+
+    // Case 1: SHA mismatch with 0 active sessions -> uploads & auto-restarts
+    let mock_idle = MockTransport::new(vec![
+        Ok(SshCaptureOutput {
+            status_code: Some(0),
+            success: true,
+            stdout: format!(
+                "Linux x86_64\nremote-agentsd {expected_ver}\n{old_sha}\nRUNNING 0 {old_sha} 0\n"
+            )
+            .into_bytes(),
+            stderr: String::new(),
+        }),
+        Ok(SshCaptureOutput {
+            status_code: Some(0),
+            success: true,
+            stdout: Vec::new(),
+            stderr: String::new(),
+        }),
+        Ok(SshCaptureOutput {
+            status_code: Some(0),
+            success: true,
+            stdout: Vec::new(),
+            stderr: String::new(),
+        }),
+    ]);
+
+    unsafe {
+        std::env::set_var("REMOTE_AGENTS_DAEMON_BIN", &fake_bin);
+    }
+    let boot_idle = DaemonBootstrapper::new(&mock_idle);
+    let ep = SshEndpoint {
+        destination: "quest@local-quest",
+        port: Some(22),
+        identity_file: None,
+        batch_mode: true,
+    };
+    let (outcome_idle, _) = boot_idle.connect_bridge(ep.clone(), false).await.unwrap();
+
+    // Case 2: SHA mismatch with 2 active sessions -> uploads on disk, warns, does NOT kill active sessions
+    let mock_busy = MockTransport::new(vec![
+        Ok(SshCaptureOutput {
+            status_code: Some(0),
+            success: true,
+            stdout: format!(
+                "Linux x86_64\nremote-agentsd {expected_ver}\n{old_sha}\nRUNNING 2 {old_sha} 0\n"
+            )
+            .into_bytes(),
+            stderr: String::new(),
+        }),
+        Ok(SshCaptureOutput {
+            status_code: Some(0),
+            success: true,
+            stdout: Vec::new(),
+            stderr: String::new(),
+        }),
+        Ok(SshCaptureOutput {
+            status_code: Some(0),
+            success: true,
+            stdout: Vec::new(),
+            stderr: String::new(),
+        }),
+    ]);
+    let boot_busy = DaemonBootstrapper::new(&mock_busy);
+    let (outcome_busy, _) = boot_busy.connect_bridge(ep.clone(), false).await.unwrap();
+    unsafe {
+        std::env::remove_var("REMOTE_AGENTS_DAEMON_BIN");
+    }
+
+    assert!(outcome_idle.uploaded_daemon);
+    assert!(outcome_idle.restarted_daemon);
+    assert_eq!(outcome_idle.stale_running_sessions, None);
+    {
+        let calls = mock_idle.calls.lock().unwrap();
+        assert!(
+            calls[1]
+                .command
+                .contains(&format!("remote-agentsd-{expected_ver}-"))
+        );
+        assert!(calls[2].command.contains("\"$bin\" stop"));
+    }
+
+    assert!(outcome_busy.uploaded_daemon);
+    assert!(!outcome_busy.restarted_daemon);
+    assert_eq!(outcome_busy.stale_running_sessions, Some(2));
+    {
+        let calls = mock_busy.calls.lock().unwrap();
+        assert!(!calls[2].command.contains("\"$bin\" stop"));
+    }
+
+    // Verify SSH -L 1455 interactive TTY command builder places forwards before `--`
+    let transport = OpenSshTransport::new(SshConfig::default());
+    let args = transport.build_interactive_tty_args(
+        &ep,
+        &["127.0.0.1:1455:127.0.0.1:1455".to_string()],
+        "sh -lc 'codex login'",
+    );
+    let dashdash_pos = args.iter().position(|a| a == "--").unwrap();
+    let fwd_pos = args.iter().position(|a| a == "-L").unwrap();
+    assert!(fwd_pos < dashdash_pos);
+    assert_eq!(args[fwd_pos + 1], "127.0.0.1:1455:127.0.0.1:1455");
+    assert!(args.iter().any(|a| a == "ExitOnForwardFailure=no"));
+    assert_eq!(args[0], "-t");
 }

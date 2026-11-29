@@ -346,6 +346,12 @@ impl TuiApp {
                 self.status_banner = Some(sanitize_terminal_text(message));
                 self.push_line(TranscriptKind::Error, &format!("[broker] {message}"));
             }
+            NormalizedSessionEvent::AvailableCommandsUpdated { .. }
+            | NormalizedSessionEvent::CurrentModeUpdated { .. }
+            | NormalizedSessionEvent::ConfigOptionsUpdated { .. }
+            | NormalizedSessionEvent::UsageUpdated { .. }
+            | NormalizedSessionEvent::ToolCallDiff { .. }
+            | NormalizedSessionEvent::ToolCallOutputDelta { .. } => {}
         }
     }
 

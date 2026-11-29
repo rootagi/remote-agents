@@ -1,43 +1,78 @@
-# Architecture Overview
+# System Architecture
 
-`remote-agents` separates **Agent** (which AI agent runtime runs), **Host** (which SSH-accessible machine executes it), and **Workspace** (which repository or isolated worktree it edits) while preserving live agent sessions across SSH disconnects and multi-client inspection.
+`remote-agents` separates local user interaction and optional secret storage from remote agent execution over a multiplexed OpenSSH stdio transport.
 
-## Workspace Crates
+---
 
-| Crate | Purpose |
-|---|---|
-| `crates/ra-proto` | Binary mux protocol v3 (`MuxFrame`), channel parity (`ChannelKind`), RPC request/response enums (`DaemonRequest`/`DaemonResponse`), normalized events (`SequencedEvent`), typed `WireErrorCode`, and terminal/control sanitizer |
-| `crates/ra-config` | XDG path layout (`AppPaths`), global `config.toml` (`AppConfig`), context files, per-repo `.remote-agents.toml`, built-in ACP catalog + CDN registry parser, `SecretVault` trait + `OsKeyringVault` / `InMemorySecretVault` |
-| `crates/ra-ssh` | `~/.ssh/config` host discovery, `ssh -G` target resolver, POSIX shell quoting, hardened `OpenSshTransport`, SHA-256 `remote-agentsd` bootstrapper, optional `RusshTransport` (`--features russh-transport`) |
-| `crates/ra-acp` | Dual ACP v1 + v2 stdio client (`AcpAgentHandle`), capability probing & `Auto` fallback, `providers/set` broker binding, normalized tool/permission streams, optional `spawn_codex_native` (`--features native-codex`) |
-| `crates/ra-daemon` | User-space `remote-agentsd`: `0600` Unix socket + `SO_PEERCRED` auth, SQLite WAL session/event journal, `LockManager` single-writer leases, Model B HTTP proxy listeners, Git worktree & attachment managers, `audit.jsonl` |
-| `crates/ra-cli` | Local `remote-agents` controller CLI, `LocalHttpBroker` outbound proxy with SSRF protection, SSH exponential-backoff reconnect loop, plain stream renderer, and interactive `ratatui` split-pane TUI |
+## Crate Responsibilities
 
-## Mux Protocol v3 Wire Framing
+| Crate | Role |
+| :--- | :--- |
+| `ra-proto` | `Mux v3` binary frame codec, typed `DaemonRequest`/`DaemonResponse`/`DaemonEvent`, normalized session events, config options, telemetry, and secret redaction. |
+| `ra-config` | Global `config.toml`, project `.remote-agents.toml`, sticky `context.toml`, XDG `AppPaths`, built-in + ACP CDN agent registry, and `OsKeyringVault`. |
+| `ra-ssh` | `~/.ssh/config` + `ssh -G` target discovery, hardened OpenSSH subprocess transport, interactive PTY with scoped `-L` forwarding, SHA-256 daemon auto-upgrade, and `stdio-bridge` launch. |
+| `ra-acp` | ACP v1/v2 process driver (`Client`), `codex app-server` native driver (`codex_native`), permission handling, and event/usage/config normalization. |
+| `ra-daemon` | Single-user remote daemon (`remote-agentsd`), Unix domain socket (`SO_PEERCRED` + `0600`), session persistence & replay log, single-writer control lock, worktree CRUD, remote auth checks/logout, and `audit.jsonl`. |
+| `ra-broker` | Local ephemeral loopback HTTP proxy (Model B) enforcing `UpstreamPolicy::ProductionStrict` before injecting keyring credentials. |
+| `ra-tui` | Fullscreen `ratatui` terminal client (`RemoteSessionWidget`, owned-screen `TranscriptView`, `ListSelectionView` pickers, overlays, non-blocking clipboard/OSC 52 copy-on-select). |
+| `ra-cli` | CLI command parser (`clap`), remote setup & OAuth orchestrator, `doctor` diagnostics, and TUI/JSON session launcher. |
 
-Single bidirectional stream (bridged over SSH stdio or local Unix domain socket) carrying length-prefixed binary frames encoded with `postcard`:
+---
+
+## High-Level Data Flow
 
 ```text
-+--------------------+------------------+---------------+--------------------+
-| payload_len: u32BE | channel_id: u32BE| frame_type:u8 | payload: [u8; len] |
-+--------------------+------------------+---------------+--------------------+
++------------------------------------------+          SSH stdio (Mux v3)          +------------------------------------------+
+| Local Machine                            | =====================================> | Remote SSH Host                          |
+|                                          |   remote-agentsd stdio-bridge          |                                          |
+|  remote-agents CLI / ra-tui              |                                        |  remote-agentsd (persistent user daemon) |
+|   |- TranscriptView / Composer / Pickers | <===================================== |   |- Unix socket + SO_PEERCRED (0600)    |
+|   `- Model B: ra-broker loopback proxy   |   Ch 0: Control RPC / Events           |   |- SessionManager & Replay Event Log   |
+|      + OS Keyring (never sent remotely)  |   Ch odd: ClientData (<= 10 MiB)       |   |- Controller Lock (single-writer)     |
+|                                          |   Ch even: DaemonBroker (proxy)        |   |- Supervisor (login env probe)        |
++------------------------------------------+                                        |   `- ACP v1/v2 or codex app-server child   |
+                                                                                    +------------------------------------------+
 ```
 
-- **Channel `0` (`Control`)**: `Hello(v3)`, `ControlRequest(RpcEnvelope)`, `ControlResponse(RpcReply)`, `SessionEvent(SequencedEvent)`, `Ping`, `Pong`.
-- **Odd channels (`1, 3, 5...`, `ClientData`)**: Local client-to-daemon bounded attachment uploads (`StreamOpenMeta::AttachmentUpload` + `<= 256 KiB` `StreamData` chunks up to `10 MiB` total + `StreamClose`/`StreamError`).
-- **Even channels (`2, 4, 6...`, `DaemonBroker`)**: Daemon-to-workstation Model B LLM HTTP forwarding (`StreamOpenMeta::BrokerHttpRequest` -> `BrokerHttpResponse` + streaming SSE/JSON body chunks).
+---
 
-## Multi-Client Single-Writer Locking
+## Wire Protocol (`Mux v3`)
 
-- Every live session has at most **one** active `Controller` lease at a time.
-- Subsequent `remote-agents attach` connections join as `ReadOnly` observers (`AttachMode::ReadOnly` default, or downgraded `AttachMode::Controller` when unowned/owned).
-- Observers receive live + replayed `SequencedEvent`s (`after_seq`) without write access; mutating RPCs (`SessionSendPrompt`, `SessionCancel`, `SessionRespondPermission`, `SessionStop`, `BrokerRegister`) return `WireErrorCode::Conflict`.
-- Passing `--takeover` (or pressing `Ctrl+T` in `--tui` / invoking `session takeover`) atomically transfers write ownership, persists a sequenced `ControllerChanged` event, and sends an out-of-band `seq = 0` `DetachedByTakeover` notification to the displaced controller.
+All communication between the local `remote-agents` client and `remote-agentsd stdio-bridge` travels over OpenSSH standard input/output using length-delimited `Mux v3` frames (`ra-proto`):
 
-## Model B Local Credential Broker
+- **5-byte header**: `[channel_id: u32 big-endian][frame_type: u8]`.
+- **Channel `0` (`Control`)**: JSON-RPC `DaemonRequest`, `DaemonResponse`, and `DaemonEvent` broadcasts (session list, attach/replay, prompt dispatch, `SessionSetConfigOption`, `SessionSetMode`, permission approval, git diff, remote `@file` search, status).
+- **Odd channels (`ClientData`)**: Client-initiated streams (e.g., staged `--attach` file uploads). Bounded to **10 MiB** per stream to prevent remote memory exhaustion.
+- **Even channels (`DaemonBroker`)**: Daemon-initiated reverse streams proxying HTTPS API requests from remote Model B agent processes back to the local `ra-broker` instance.
 
-1. `ra-cli` reads the provider secret from the local OS keyring (`OsKeyringVault`) into a `SecretString` and generates a random opaque `ephemeral_token`.
-2. `DaemonRequest::BrokerRegister` passes only `(provider_id, api_type, ephemeral_token)` to `remote-agentsd`.
-3. `BrokerManager` binds an ephemeral `127.0.0.1:0` loopback HTTP listener on the remote host and pushes config via ACP `providers/set` (plus child env `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` / `GOOGLE_GEMINI_BASE_URL` + ephemeral key).
-4. Remote agent requests authenticate against the loopback listener using `constant_time_eq`, strip inbound auth headers/query keys, and tunnel the request back over an even `DaemonBroker` mux channel to `LocalHttpBroker`.
-5. `LocalHttpBroker` validates the upstream URL against `UpstreamPolicy::ProductionStrict`, injects the real API key from `SecretVault` at the outbound TLS boundary, and streams response chunks (including SSE `text/event-stream`) back through the mux.
+Because `Mux v3` multiplexes control, attachments, and Model B API traffic over standard SSH `stdin`/`stdout`, active sessions require **zero persistent TCP listening ports or SSH port forwards**. (Optional port forwarding `-L 127.0.0.1:1455:127.0.0.1:1455` is opened only transiently during user-initiated browser OAuth login.)
+
+---
+
+## Remote Daemon Lifecycle & Auto-Upgrade
+
+`ra-ssh::DaemonBootstrapper` handles daemon verification and upgrade cleanly inside the connection bootstrap sequence:
+
+1. **Discovery**: Locates the local `remote-agentsd` binary via `REMOTE_AGENTS_DAEMON_BIN` or sibling/ancestor `target/{release,debug}/remote-agentsd` directories, and computes its local SHA-256 digest.
+2. **Remote Probe**: Runs an SSH probe checking `uname -sm`, remote `~/.local/share/remote-agents/bin/remote-agentsd`, its `sha256sum` (or `shasum -a 256`), and live daemon state via `status --json` + `/proc/<pid>/exe`.
+3. **Atomic Upload**: If the remote binary is missing or its SHA-256 differs from the local binary, uploads `remote-agentsd-<version>-<short-sha>` to a staging temp file (`chmod 0755`) and atomically updates the `remote-agentsd` symlink.
+4. **Safe Restart Policy**:
+   - **Running PID differs from on-disk binary SHA-256 + `0` active sessions**: Automatically stops and restarts `remote-agentsd` so clients immediately talk to the upgraded daemon.
+   - **Running PID differs + `> 0` active sessions**: Leaves existing sessions untouched and emits a non-fatal warning prompting `remote-agents daemon restart --force <host>` when ready.
+5. **Persistence**: Prefers `systemd-run --user --scope` (or unit properties) when systemd user lingering (`Linger=yes`) is available; otherwise spawns `--daemonize` directly.
+
+---
+
+## Agent Runtime, Normalization & Control
+
+`remote-agentsd` supports two protocol drivers behind a uniform normalized stream (`ra-acp`):
+
+1. **ACP Driver (`ra-acp::Client`)**: Drives ACP v1/v2 compatible agents over stdio JSON-RPC, capturing `NewSessionResponse.config_options` and `modes`, streaming `SessionUpdate` deltas (`AgentMessageChunk`, `AgentThoughtChunk`, `ToolCall`, `UsageUpdate`, `ConfigOptionUpdate`), and invoking `session/set_config_option` / `session/set_mode`.
+2. **Codex Native Driver (`ra-acp::codex_native`)**: Drives `codex app-server` directly when requested (`--native-codex` or fallback configuration), mapping `model/list`, `thread/tokenUsage/updated`, and `account/rateLimits/updated` into identical `ConfigOptionsUpdated` and `UsageUpdated` events.
+
+### Single-Writer Locking & Prompt-Echo Deduplication
+
+- Every running session tracks an active controller (`controller_id`). Only the controller client may send prompts, cancel turns, resolve permissions, or change `/model`, `/reasoning`, and `/mode`.
+- Additional attached clients enter read-only observer mode (`--readonly`) and receive real-time event replay, takeover notifications, and can assume ownership via `/takeover` (`Ctrl+K`) or `session takeover`.
+- `SessionManager` records the most recently dispatched user prompt per session to suppress duplicate echoed `UserMessageChunk` notifications emitted by ACP agents during live turns, while preserving full user-prompt history replay when reattaching to persisted sessions.
+- `SessionManager` caches normalized `config_options` (models, reasoning efforts, operating modes) so reattaching clients immediately see accurate `/model`, `/reasoning`, `/mode`, and statusline state.

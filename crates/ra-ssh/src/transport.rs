@@ -97,7 +97,12 @@ impl OpenSshTransport {
         Self { config }
     }
 
-    fn build_base_command(&self, endpoint: &SshEndpoint<'_>, allocate_tty: bool) -> Command {
+    fn build_base_command_with_forwards(
+        &self,
+        endpoint: &SshEndpoint<'_>,
+        allocate_tty: bool,
+        local_forwards: &[String],
+    ) -> Command {
         let mut cmd = Command::new(&self.config.binary);
         cmd.arg(if allocate_tty { "-t" } else { "-T" });
         cmd.args(["-o", "ControlMaster=no"]);
@@ -127,6 +132,12 @@ impl OpenSshTransport {
                 self.config.strict_host_key_checking.as_ssh_arg()
             ),
         ]);
+        if !local_forwards.is_empty() {
+            cmd.args(["-o", "ExitOnForwardFailure=no"]);
+            for fwd in local_forwards {
+                cmd.args(["-L", fwd]);
+            }
+        }
         if endpoint.batch_mode {
             cmd.args(["-o", "BatchMode=yes"]);
         }
@@ -140,13 +151,34 @@ impl OpenSshTransport {
         cmd
     }
 
-    /// Execute an interactive command with PTY allocation (`ssh -t`) for provider login flows.
-    pub async fn run_interactive_tty(
+    fn build_base_command(&self, endpoint: &SshEndpoint<'_>, allocate_tty: bool) -> Command {
+        self.build_base_command_with_forwards(endpoint, allocate_tty, &[])
+    }
+
+    /// Build the exact OpenSSH argument list for an interactive TTY command with optional `-L` forwards.
+    #[must_use]
+    pub fn build_interactive_tty_args(
+        &self,
+        endpoint: &SshEndpoint<'_>,
+        local_forwards: &[String],
+        remote_command: &str,
+    ) -> Vec<String> {
+        let mut cmd = self.build_base_command_with_forwards(endpoint, true, local_forwards);
+        cmd.arg(remote_command);
+        cmd.as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Execute an interactive command with PTY allocation (`ssh -t`) and optional `-L` local port forwards.
+    pub async fn run_interactive_tty_with_forwards(
         &self,
         endpoint: SshEndpoint<'_>,
+        local_forwards: &[String],
         remote_command: &str,
     ) -> Result<Option<i32>, SshError> {
-        let mut cmd = self.build_base_command(&endpoint, true);
+        let mut cmd = self.build_base_command_with_forwards(&endpoint, true, local_forwards);
         cmd.arg(remote_command);
         cmd.stdin(Stdio::inherit());
         cmd.stdout(Stdio::inherit());
@@ -165,6 +197,16 @@ impl OpenSshTransport {
             });
         }
         Ok(status.code())
+    }
+
+    /// Execute an interactive command with PTY allocation (`ssh -t`) for provider login flows.
+    pub async fn run_interactive_tty(
+        &self,
+        endpoint: SshEndpoint<'_>,
+        remote_command: &str,
+    ) -> Result<Option<i32>, SshError> {
+        self.run_interactive_tty_with_forwards(endpoint, &[], remote_command)
+            .await
     }
 }
 

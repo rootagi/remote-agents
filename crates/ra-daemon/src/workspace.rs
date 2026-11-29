@@ -1,5 +1,5 @@
 use ra_config::ProjectConfig;
-use ra_proto::WorkspaceInfo;
+use ra_proto::{RemoteFileMatch, RemoteGitDiffSummary, RemoteGitFileDiff, WorkspaceInfo};
 use std::path::{Component, Path, PathBuf};
 use tokio::process::Command;
 
@@ -232,6 +232,242 @@ fn normalize_components(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Fuzzy-search files inside `workspace_dir`, honoring `.gitignore` when inside a Git repo.
+pub async fn search_workspace_files(
+    workspace_dir: &str,
+    query: &str,
+    limit: usize,
+) -> Vec<RemoteFileMatch> {
+    let root = expand_tilde(workspace_dir);
+    let max_results = limit.clamp(1, 200);
+    let mut candidates = list_repo_files(&root).await;
+    if candidates.is_empty() {
+        candidates = walk_workspace_files(&root, 4000);
+    }
+
+    let mut scored: Vec<RemoteFileMatch> = if query.trim().is_empty() {
+        candidates
+            .into_iter()
+            .take(max_results)
+            .enumerate()
+            .map(|(idx, path)| RemoteFileMatch {
+                path,
+                score: idx as i32,
+                indices: None,
+            })
+            .collect()
+    } else {
+        candidates
+            .into_iter()
+            .filter_map(|path| {
+                subsequence_match(&path, query).map(|(indices, score)| RemoteFileMatch {
+                    path,
+                    score,
+                    indices: Some(indices),
+                })
+            })
+            .collect()
+    };
+
+    scored.sort_by(|a, b| a.score.cmp(&b.score).then_with(|| a.path.cmp(&b.path)));
+    scored.truncate(max_results);
+    scored
+}
+
+async fn list_repo_files(dir: &Path) -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .current_dir(dir)
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(10_000)
+        .map(str::to_string)
+        .collect()
+}
+
+fn walk_workspace_files(root: &Path, max_files: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= max_files {
+                return out;
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == ".git" || name_str == "node_modules" || name_str == "target" {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.display().to_string());
+            }
+        }
+    }
+    out
+}
+
+fn subsequence_match(haystack: &str, needle: &str) -> Option<(Vec<usize>, i32)> {
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return Some((Vec::new(), 0));
+    }
+    let mut indices = Vec::with_capacity(needle_chars.len());
+    let mut n_idx = 0;
+    for (h_idx, ch) in haystack.chars().enumerate() {
+        for lc in ch.to_lowercase() {
+            if n_idx < needle_chars.len() && lc == needle_chars[n_idx] {
+                indices.push(h_idx);
+                n_idx += 1;
+            }
+        }
+    }
+    if n_idx != needle_chars.len() {
+        return None;
+    }
+    let first = *indices.first().unwrap_or(&0) as i32;
+    let last = *indices.last().unwrap_or(&0) as i32;
+    let span = (last - first + 1) - (needle_chars.len() as i32);
+    let mut score = span.max(0);
+    if first == 0 {
+        score -= 100;
+    }
+    Some((indices, score))
+}
+
+/// Inspect Git branch, changed-file numstats, and unified diffs inside `workspace_dir`.
+pub async fn inspect_git_diff(
+    workspace_dir: &str,
+    path_filter: Option<&str>,
+) -> RemoteGitDiffSummary {
+    let dir = expand_tilde(workspace_dir);
+    let branch = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(&dir)
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+    let status_out = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&dir)
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success());
+
+    let mut status_map = std::collections::BTreeMap::<String, String>::new();
+    if let Some(out) = status_out {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let st = line[..2].trim().to_string();
+            let file = line[3..].trim().trim_matches('"').to_string();
+            if let Some(filter) = path_filter
+                && !file.contains(filter)
+            {
+                continue;
+            }
+            status_map.insert(file, if st.is_empty() { "M".into() } else { st });
+        }
+    }
+
+    let mut files = Vec::new();
+    let mut total_added = 0_u32;
+    let mut total_removed = 0_u32;
+    const MAX_DIFF_BYTES: usize = 512 * 1024;
+    let mut remaining_bytes = MAX_DIFF_BYTES;
+
+    for (file_path, st) in &status_map {
+        let unified_diff = if st == "??" {
+            let full = dir.join(file_path);
+            match tokio::fs::read_to_string(&full).await {
+                Ok(content) => {
+                    let mut diff = format!("--- /dev/null\n+++ b/{file_path}\n");
+                    let lines: Vec<&str> = content.lines().take(200).collect();
+                    diff.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+                    for l in lines {
+                        diff.push('+');
+                        diff.push_str(l);
+                        diff.push('\n');
+                    }
+                    diff
+                }
+                Err(_) => String::new(),
+            }
+        } else {
+            Command::new("git")
+                .args(["diff", "HEAD", "--", file_path])
+                .current_dir(&dir)
+                .output()
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default()
+        };
+
+        let mut added = 0_u32;
+        let mut removed = 0_u32;
+        for l in unified_diff.lines() {
+            if l.starts_with('+') && !l.starts_with("+++") {
+                added += 1;
+            } else if l.starts_with('-') && !l.starts_with("---") {
+                removed += 1;
+            }
+        }
+        total_added += added;
+        total_removed += removed;
+
+        let capped = if unified_diff.len() > remaining_bytes {
+            let mut cut = remaining_bytes;
+            while cut > 0 && !unified_diff.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let mut s = unified_diff[..cut].to_string();
+            s.push_str("\n... (diff truncated)\n");
+            s
+        } else {
+            unified_diff
+        };
+        remaining_bytes = remaining_bytes.saturating_sub(capped.len());
+
+        files.push(RemoteGitFileDiff {
+            path: file_path.clone(),
+            status: st.clone(),
+            added,
+            removed,
+            unified_diff: capped,
+        });
+    }
+
+    RemoteGitDiffSummary {
+        branch,
+        changed_files: files.len() as u32,
+        added: total_added,
+        removed: total_removed,
+        files,
+    }
 }
 
 #[cfg(test)]

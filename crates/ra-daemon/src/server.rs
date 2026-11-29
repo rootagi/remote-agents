@@ -6,7 +6,7 @@ use crate::installer::install_agent_on_host;
 use crate::session_mgr::SessionManager;
 use crate::store::SessionStore;
 use crate::supervisor::{inspect_host_env, probe_login_env};
-use crate::workspace::inspect_workspace;
+use crate::workspace::{inspect_git_diff, inspect_workspace, search_workspace_files};
 use crate::worktree::WorktreeManager;
 use ra_proto::{
     AuditAction, ChannelKind, DaemonRequest, DaemonResponse, DaemonStatusInfo, FrameType,
@@ -22,6 +22,20 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tracing::{error, info, warn};
 use uuid::Uuid;
+
+/// Compute SHA-256 hex digest of the currently executing `remote-agentsd` binary (cached once per process).
+#[must_use]
+pub fn compute_current_exe_sha256() -> Option<String> {
+    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let bytes = std::fs::read(exe).ok()?;
+            let digest = Sha256::digest(&bytes);
+            Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+        })
+        .clone()
+}
 
 /// Compute a stable per-host identifier so shared network `$HOME` directories never collide.
 #[must_use]
@@ -143,6 +157,17 @@ pub async fn run_daemon_server_with_config(
     info!(socket = %socket_path.display(), "remote-agentsd listening");
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let binary_sha256 = Arc::new(tokio::sync::OnceCell::new());
+    {
+        let cell = Arc::clone(&binary_sha256);
+        tokio::spawn(async move {
+            let sha = tokio::task::spawn_blocking(compute_current_exe_sha256)
+                .await
+                .ok()
+                .flatten();
+            let _ = cell.set(sha);
+        });
+    }
 
     let ctx = DaemonContext {
         mgr,
@@ -155,6 +180,7 @@ pub async fn run_daemon_server_with_config(
         hostname,
         actor_uid,
         env_status,
+        binary_sha256,
         shutdown_tx,
     };
 
@@ -270,6 +296,7 @@ struct DaemonContext {
     hostname: String,
     actor_uid: u32,
     env_status: ra_proto::HostEnvStatus,
+    binary_sha256: Arc<tokio::sync::OnceCell<Option<String>>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -408,6 +435,16 @@ async fn dispatch_request(
         }),
         DaemonRequest::Status => {
             let active_sessions = ctx.mgr.active_count().await;
+            let binary_sha256 = ctx
+                .binary_sha256
+                .get_or_init(|| async {
+                    tokio::task::spawn_blocking(compute_current_exe_sha256)
+                        .await
+                        .ok()
+                        .flatten()
+                })
+                .await
+                .clone();
             Ok(DaemonResponse::Status(DaemonStatusInfo {
                 daemon_version: env!("CARGO_PKG_VERSION").to_string(),
                 host_id: ctx.host_id.clone(),
@@ -417,6 +454,7 @@ async fn dispatch_request(
                 socket_path: ctx.socket_path.display().to_string(),
                 active_sessions,
                 env_status: ctx.env_status.clone(),
+                binary_sha256,
             }))
         }
         DaemonRequest::Shutdown => {
@@ -719,6 +757,55 @@ async fn dispatch_request(
                 session_id,
                 endpoints,
             })
+        }
+        DaemonRequest::WorkspaceFileSearch {
+            session_id,
+            query,
+            limit,
+        } => {
+            let summary = ctx.mgr.get_session_summary(session_id)?;
+            let matches = search_workspace_files(&summary.workspace_cwd, &query, limit).await;
+            Ok(DaemonResponse::WorkspaceFileSearchResult { matches })
+        }
+        DaemonRequest::WorkspaceGitDiff { session_id, path } => {
+            let summary = ctx.mgr.get_session_summary(session_id)?;
+            let diff = inspect_git_diff(&summary.workspace_cwd, path.as_deref()).await;
+            Ok(DaemonResponse::WorkspaceGitDiffResult(diff))
+        }
+        DaemonRequest::AuditTail { session_id, limit } => {
+            let entries = ctx
+                .audit
+                .read_entries()
+                .map_err(|e| WireError::new(ra_proto::WireErrorCode::Internal, e.to_string()))?;
+            let filtered: Vec<_> = entries
+                .into_iter()
+                .filter(|e| session_id.is_none_or(|sid| e.session_id == Some(sid)))
+                .collect();
+            let take_n = limit.clamp(1, 500);
+            let start = filtered.len().saturating_sub(take_n);
+            Ok(DaemonResponse::AuditTailResult(filtered[start..].to_vec()))
+        }
+        DaemonRequest::SessionSetConfigOption {
+            session_id,
+            config_id,
+            value,
+        } => {
+            let options = ctx
+                .mgr
+                .set_config_option(client_id, session_id, config_id, value)
+                .await?;
+            Ok(DaemonResponse::SessionConfigOptions { options })
+        }
+        DaemonRequest::SessionSetMode {
+            session_id,
+            mode_id,
+        } => {
+            let options = ctx.mgr.set_mode(client_id, session_id, mode_id).await?;
+            if options.is_empty() {
+                Ok(DaemonResponse::Ack)
+            } else {
+                Ok(DaemonResponse::SessionConfigOptions { options })
+            }
         }
     }
 }

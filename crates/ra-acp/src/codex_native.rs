@@ -4,7 +4,8 @@ use crate::client::{
 };
 use ra_proto::{
     AgentCapabilitiesSummary, NormalizedSessionEvent, PermissionDecision, PermissionMode,
-    PermissionOptionKindLite, PermissionOptionSummary, ToolCallKindLite, ToolCallStatusLite,
+    PermissionOptionKindLite, PermissionOptionSummary, SessionConfigChoice,
+    SessionConfigOptionSummary, ToolCallKindLite, ToolCallStatusLite,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -31,8 +32,16 @@ pub async fn spawn_codex_native(
     let (mut stdin, stdout, stderr_ring) = take_child_io(&mut child, &spec.command)?;
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ControlCommand>();
-    let (init_tx, init_rx) =
-        oneshot::channel::<Result<(String, AgentCapabilitiesSummary), AcpError>>();
+    let (init_tx, init_rx) = oneshot::channel::<
+        Result<
+            (
+                String,
+                AgentCapabilitiesSummary,
+                Vec<SessionConfigOptionSummary>,
+            ),
+            AcpError,
+        >,
+    >();
     let pending_approvals: PendingApprovalsMap = Arc::new(Mutex::new(HashMap::new()));
     let pending_rpc: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
     let active_turn_reply: TurnReplySlot = Arc::new(Mutex::new(None));
@@ -194,6 +203,11 @@ pub async fn spawn_codex_native(
                 .unwrap_or_else(|| format!("codex-thread-{}", Uuid::new_v4().simple()))
         };
 
+        let mut initial_config_options = Vec::new();
+        if let Ok(Ok(models_val)) = rpc_call("model/list", json!({})).await {
+            initial_config_options = parse_codex_model_list(&models_val);
+        }
+
         let caps = AgentCapabilitiesSummary {
             protocol_version: 2,
             agent_name: Some("codex-native".into()),
@@ -205,14 +219,18 @@ pub async fn spawn_codex_native(
             llm_providers: false,
             auth_methods: vec!["chatgpt".into(), "openai_api_key".into()],
         };
-        Ok::<_, AcpError>((thread_id, caps))
+        Ok::<_, AcpError>((thread_id, caps, initial_config_options))
     }
     .await;
 
     match init_res {
-        Ok((thread_id, caps)) => {
+        Ok((thread_id, caps, initial_config_options)) => {
             initialized.store(true, Ordering::Release);
-            let _ = init_tx.send(Ok((thread_id.clone(), caps)));
+            let _ = init_tx.send(Ok((
+                thread_id.clone(),
+                caps,
+                initial_config_options.clone(),
+            )));
 
             let tid_for_loop = thread_id.clone();
             let pending_rpc_loop = Arc::clone(&pending_rpc);
@@ -220,6 +238,7 @@ pub async fn spawn_codex_native(
             let turn_reply_loop = Arc::clone(&active_turn_reply);
             let turn_id_loop = Arc::clone(&active_turn_id);
             let next_id_loop = Arc::clone(&next_rpc_id);
+            let config_state = Arc::new(Mutex::new(initial_config_options));
 
             tokio::spawn(async move {
                 while let Some(cmd) = cmd_rx.recv().await {
@@ -239,6 +258,30 @@ pub async fn spawn_codex_native(
                                     }));
                                 }
                             }
+                            let (selected_model, selected_effort) = {
+                                let opts = config_state.lock().expect("config state");
+                                let model = opts
+                                    .iter()
+                                    .find(|o| o.config_id == "model")
+                                    .map(|o| o.current_value.clone())
+                                    .filter(|v| !v.is_empty());
+                                let effort = opts
+                                    .iter()
+                                    .find(|o| o.config_id == "reasoning_effort")
+                                    .map(|o| o.current_value.clone())
+                                    .filter(|v| !v.is_empty());
+                                (model, effort)
+                            };
+                            let mut params = json!({
+                                "threadId": tid_for_loop,
+                                "input": input_items,
+                            });
+                            if let Some(m) = selected_model {
+                                params["model"] = json!(m);
+                            }
+                            if let Some(e) = selected_effort {
+                                params["effort"] = json!(e);
+                            }
                             let id = next_id_loop.fetch_add(1, Ordering::Relaxed);
                             let (tx, rx) = oneshot::channel();
                             pending_rpc_loop.lock().expect("rpc lock").insert(id, tx);
@@ -247,10 +290,7 @@ pub async fn spawn_codex_native(
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "method": "turn/start",
-                                    "params": {
-                                        "threadId": tid_for_loop,
-                                        "input": input_items,
-                                    }
+                                    "params": params,
                                 })
                                 .to_string(),
                             );
@@ -290,6 +330,43 @@ pub async fn spawn_codex_native(
                                 "codex native adapter uses env-based base URL configuration".into(),
                             ));
                         }
+                        ControlCommand::SetConfigOption {
+                            config_id,
+                            value,
+                            reply,
+                        } => {
+                            let updated = {
+                                let mut opts = config_state.lock().expect("config state");
+                                if let Some(opt) =
+                                    opts.iter_mut().find(|o| o.config_id == config_id)
+                                {
+                                    opt.current_value = value;
+                                } else {
+                                    opts.push(SessionConfigOptionSummary {
+                                        config_id: config_id.clone(),
+                                        name: config_id.clone(),
+                                        description: None,
+                                        category: Some(config_id),
+                                        current_value: value,
+                                        choices: Vec::new(),
+                                    });
+                                }
+                                opts.clone()
+                            };
+                            let _ = reply.send(Ok(updated));
+                        }
+                        ControlCommand::SetMode { mode_id, reply } => {
+                            let updated = {
+                                let mut opts = config_state.lock().expect("config state");
+                                if let Some(opt) = opts.iter_mut().find(|o| {
+                                    o.config_id == "mode" || o.category.as_deref() == Some("mode")
+                                }) {
+                                    opt.current_value = mode_id;
+                                }
+                                opts.clone()
+                            };
+                            let _ = reply.send(Ok(updated));
+                        }
                         ControlCommand::Cancel => {
                             let tid_opt = turn_id_loop.lock().expect("turn id").clone();
                             let id = next_id_loop.fetch_add(1, Ordering::Relaxed);
@@ -313,11 +390,13 @@ pub async fn spawn_codex_native(
                 }
             });
 
-            let (upstream_session_id, capabilities) =
+            let (upstream_session_id, capabilities, initial_config_options) =
                 init_rx.await.map_err(|_| AcpError::ChannelClosed)??;
             Ok(AcpAgentHandle {
                 upstream_session_id,
                 capabilities,
+                initial_config_options,
+                initial_mode_id: None,
                 cmd_tx,
                 pending_approvals,
                 pgid,
@@ -487,15 +566,83 @@ fn handle_codex_notification(
                         .and_then(Value::as_str)
                         .unwrap_or(item_type)
                         .to_string();
+                    let detail = item
+                        .get("aggregatedOutput")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
                     let _ = events.send(NormalizedSessionEvent::ToolCallUpdate {
                         tool_call_id: id,
                         title: Some(title),
                         kind: Some(kind),
                         status: Some(status),
-                        detail: None,
+                        detail,
                         locations: Vec::new(),
                     });
                 }
+            }
+        }
+        "item/commandExecution/outputDelta" => {
+            if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                let id = params
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("exec")
+                    .to_string();
+                let _ = events.send(NormalizedSessionEvent::ToolCallOutputDelta {
+                    tool_call_id: id,
+                    text: delta.to_string(),
+                });
+            }
+        }
+        "thread/tokenUsage/updated" => {
+            if let Some(usage) = params.get("tokenUsage") {
+                let bucket = usage.get("last").or_else(|| usage.get("total"));
+                let total = bucket
+                    .and_then(|u| u.get("totalTokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let input_tokens = bucket
+                    .and_then(|u| u.get("inputTokens"))
+                    .and_then(Value::as_u64);
+                let output_tokens = bucket
+                    .and_then(|u| u.get("outputTokens"))
+                    .and_then(Value::as_u64);
+                let cached_input_tokens = bucket
+                    .and_then(|u| u.get("cachedInputTokens"))
+                    .and_then(Value::as_u64);
+                let reasoning_tokens = bucket
+                    .and_then(|u| u.get("reasoningOutputTokens"))
+                    .and_then(Value::as_u64);
+                let window = usage
+                    .get("modelContextWindow")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let _ = events.send(NormalizedSessionEvent::UsageUpdated {
+                    used_tokens: total,
+                    context_size: window,
+                    cost_amount: None,
+                    cost_currency: None,
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
+                    reasoning_tokens,
+                    rate_limit_summary: None,
+                });
+            }
+        }
+        "account/rateLimits/updated" => {
+            if let Some(summary) = format_codex_rate_limits(params) {
+                let _ = events.send(NormalizedSessionEvent::UsageUpdated {
+                    used_tokens: 0,
+                    context_size: 0,
+                    cost_amount: None,
+                    cost_currency: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cached_input_tokens: None,
+                    reasoning_tokens: None,
+                    rate_limit_summary: Some(summary),
+                });
             }
         }
         "turn/completed" => {
@@ -511,5 +658,126 @@ fn handle_codex_notification(
             }
         }
         _ => {}
+    }
+}
+
+fn parse_codex_model_list(val: &Value) -> Vec<SessionConfigOptionSummary> {
+    let Some(items) = val
+        .get("data")
+        .or_else(|| val.get("models"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut model_choices = Vec::new();
+    let mut default_model = String::new();
+    let mut effort_choices = Vec::new();
+    let mut default_effort = String::new();
+
+    for item in items {
+        let id = item
+            .get("id")
+            .or_else(|| item.get("model"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let name = item
+            .get("displayName")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or(&id)
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let is_default = item
+            .get("isDefault")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_default || default_model.is_empty() {
+            default_model = id.clone();
+            if let Some(efforts) = item
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+            {
+                effort_choices = efforts
+                    .iter()
+                    .filter_map(|e| {
+                        let ev = e
+                            .get("reasoningEffort")
+                            .or_else(|| e.get("effort"))
+                            .and_then(Value::as_str)
+                            .or_else(|| e.as_str())?;
+                        let desc = e
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        Some(SessionConfigChoice {
+                            value: ev.to_string(),
+                            name: ev.to_string(),
+                            description: desc,
+                            group: None,
+                        })
+                    })
+                    .collect();
+            }
+            if let Some(def_eff) = item.get("defaultReasoningEffort").and_then(Value::as_str) {
+                default_effort = def_eff.to_string();
+            }
+        }
+        model_choices.push(SessionConfigChoice {
+            value: id,
+            name,
+            description,
+            group: None,
+        });
+    }
+
+    let mut out = Vec::new();
+    if !model_choices.is_empty() {
+        out.push(SessionConfigOptionSummary {
+            config_id: "model".to_string(),
+            name: "Model".to_string(),
+            description: Some("Select the Codex model".to_string()),
+            category: Some("model".to_string()),
+            current_value: default_model,
+            choices: model_choices,
+        });
+    }
+    if !effort_choices.is_empty() {
+        if default_effort.is_empty() {
+            default_effort = effort_choices[0].value.clone();
+        }
+        out.push(SessionConfigOptionSummary {
+            config_id: "reasoning_effort".to_string(),
+            name: "Reasoning Effort".to_string(),
+            description: Some("Reasoning effort level for the active model".to_string()),
+            category: Some("thought_level".to_string()),
+            current_value: default_effort,
+            choices: effort_choices,
+        });
+    }
+    out
+}
+
+fn format_codex_rate_limits(params: &Value) -> Option<String> {
+    let rl = params.get("rateLimits").unwrap_or(params);
+    let mut parts = Vec::new();
+    for (label, key) in [("5h", "primary"), ("weekly", "secondary")] {
+        if let Some(win) = rl.get(key)
+            && let Some(used_pct) = win.get("usedPercent").and_then(Value::as_f64)
+        {
+            let remaining = (100.0 - used_pct).clamp(0.0, 100.0);
+            parts.push(format!("{label}: {remaining:.0}% left"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
     }
 }

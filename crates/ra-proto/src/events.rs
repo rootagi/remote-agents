@@ -111,6 +111,53 @@ pub struct AttachmentInput {
     pub data_base64: String,
 }
 
+/// Slash/agent command advertised dynamically over ACP `AvailableCommandsUpdate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailableCommandSummary {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub input_hint: Option<String>,
+}
+
+/// Selectable choice within an ACP session configuration option (model, reasoning effort, mode, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionConfigChoice {
+    pub value: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// Normalized ACP session configuration option advertised via `session/new`, `session/load`,
+/// `config_option_update`, or `codex app-server` `model/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionConfigOptionSummary {
+    pub config_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    pub current_value: String,
+    #[serde(default)]
+    pub choices: Vec<SessionConfigChoice>,
+}
+
+/// File modification diff emitted inside a tool call update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallDiffSummary {
+    pub path: String,
+    #[serde(default)]
+    pub old_text: Option<String>,
+    #[serde(default)]
+    pub new_text: Option<String>,
+    #[serde(default)]
+    pub patch: Option<String>,
+}
+
 /// Acknowledgement returned when a prompt is accepted for execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptAck {
@@ -194,5 +241,40 @@ pub enum NormalizedSessionEvent {
     },
     BrokerDisconnected {
         message: String,
+    },
+    AvailableCommandsUpdated {
+        commands: Vec<AvailableCommandSummary>,
+    },
+    CurrentModeUpdated {
+        mode_id: String,
+    },
+    ConfigOptionsUpdated {
+        options: Vec<SessionConfigOptionSummary>,
+    },
+    UsageUpdated {
+        used_tokens: u64,
+        context_size: u64,
+        #[serde(default)]
+        cost_amount: Option<String>,
+        #[serde(default)]
+        cost_currency: Option<String>,
+        #[serde(default)]
+        input_tokens: Option<u64>,
+        #[serde(default)]
+        output_tokens: Option<u64>,
+        #[serde(default)]
+        cached_input_tokens: Option<u64>,
+        #[serde(default)]
+        reasoning_tokens: Option<u64>,
+        #[serde(default)]
+        rate_limit_summary: Option<String>,
+    },
+    ToolCallDiff {
+        tool_call_id: String,
+        diffs: Vec<ToolCallDiffSummary>,
+    },
+    ToolCallOutputDelta {
+        tool_call_id: String,
+        text: String,
     },
 }

@@ -502,6 +502,7 @@ fn all_daemon_response_and_event_variants_round_trip() {
                 node_version: Some("v22.11.0".into()),
                 shell: "/bin/bash".into(),
             },
+            binary_sha256: Some("deadbeef".repeat(8)),
         }),
         DaemonResponse::ShutdownAck,
         DaemonResponse::Workspace(WorkspaceInfo {

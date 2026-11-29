@@ -1,59 +1,63 @@
 # Contributing to `remote-agents`
 
-Thank you for helping improve `remote-agents`!
+## Prerequisites
 
-## Development Prerequisites
-
-- Rust `>= 1.89.0` (`rustup toolchain install stable`) with `clippy` and `rustfmt`
-- C toolchain (`gcc`, `pkg-config`) for bundled `rusqlite` compilation
-- OpenSSH (`ssh`) and `git` for remote integration & worktree tests
-- `python3` (used for mock ACP agent protocol fixtures)
-- Optional: `docker` and `docker compose` for the container E2E test scripts
+- **Rust toolchain** matching the workspace edition/toolchain (`cargo`, `rustfmt`, `clippy`).
+- **OpenSSH client** (`ssh`) on `PATH` for remote transport and E2E SSH harness tests.
+- **Docker** (optional) for containerized SSH daemon E2E integration tests (`tests/e2e_docker/`).
 
 ## Workspace Structure
 
 ```text
 crates/
-  ra-proto/    # Wire framing (Mux v3), RPC types, error codes, sanitizer
-  ra-config/   # XDG config, project .remote-agents.toml, agent & provider registry
-  ra-ssh/      # OpenSSH / ssh -G resolver, bootstrapper, optional russh backend
-  ra-acp/      # ACP v1/v2 protocol client, capability probe, optional native-codex
-  ra-daemon/   # remote-agentsd binary, SQLite WAL journal, Model B proxy, worktrees
-  ra-cli/      # remote-agents CLI binary, ratatui TUI, local Model B HTTP broker
-fuzz/          # Standalone libFuzzer crate (excluded from default stable workspace)
-tests/e2e/     # Dockerized OpenSSH, ProxyJump bastion, and multi-client E2E harnesses
+  ra-proto/    Wire framing (Mux v3), JSON-RPC messages, normalized events, secret redaction
+  ra-config/   XDG paths, config.toml, .remote-agents.toml, agent registry, OS keyring vault
+  ra-ssh/      OpenSSH transport, ~/.ssh/config + ssh -G discovery, SHA-256 daemon bootstrap
+  ra-acp/      ACP v1/v2 adapter, codex app-server client, tool & config_options normalization
+  ra-daemon/   Persistent remote daemon (remote-agentsd), session manager, worktrees, audit log
+  ra-broker/   Local credential broker & SSRF-hardened upstream validation
+  ra-tui/      Fullscreen ratatui UI, TranscriptView, pickers, overlays, clipboard
+  ra-cli/      CLI binary (remote-agents), orchestrator, interactive auth & host commands
+tests/
+  e2e_docker/  Containerized OpenSSH + daemon integration suite
 ```
 
-## Verification Checklist
+## Verification Before Submitting PRs
 
-Before submitting a pull request, run:
+Run formatting, lints, release binary compilation, and the workspace test suite:
 
 ```bash
-cargo fmt --all -- --check
+# Formatting & static analysis
+cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --workspace --all-features --all-targets -- -D warnings
-cargo test --workspace
-cargo test --workspace --all-features
-cargo bench --workspace --no-run
+
+# Release binaries (local CLI + remote daemon)
+cargo build --release --bins
+
+# Workspace tests (excluding ra-tui if running separately with controlled thread pool)
+cargo test --workspace --exclude ra-tui
+
+# Full TUI suite (unit, snapshot, proptest, and mock-daemon E2E tests)
+cargo test -p ra-tui -- --test-threads=8
+
+# Criterion protocol benchmarks (optional performance check)
+cargo bench -p ra-proto
 ```
 
-For heavy stress/soak tests (`#[ignore]`):
+> **Note on `ra-tui` threading**: Running `cargo test -p ra-tui -- --test-threads=8` is recommended when executing snapshot and PTY/clipboard tests concurrently on high-core-count machines.
+
+## Containerized E2E Tests
+
+Run the full Docker OpenSSH + `remote-agentsd` E2E test harness (requires Docker daemon access):
 
 ```bash
-cargo test --workspace --all-features -- --ignored
+REMOTE_AGENTS_E2E_DOCKER=1 cargo test -p ra-cli --test e2e_docker
 ```
 
-For real containerized SSH end-to-end validation (requires Docker):
+## Coding & Architecture Rules
 
-```bash
-./tests/e2e/run_docker_e2e.sh
-./tests/e2e/run_bastion_e2e.sh
-./tests/e2e/run_takeover_worktree_e2e.sh
-```
-
-## Code Style & Safety Guidelines
-
-- Never log, persist, or forward raw API keys inside `audit.jsonl`, `state.db`, RPC payloads, or error messages.
-- Keep `cargo test --workspace` fast (`< 30s` incremental); place multi-thousand-iteration stress tests behind `#[ignore]`.
-- Ensure all newly added terminal output paths sanitize untrusted agent text via `ra_proto::sanitize_terminal_text`.
-- Maintain strict `-- -D warnings` cleanliness under both default features and `--all-features`.
+1. **No blocking I/O on the async reactor**: Perform blocking filesystem reads, SHA-256 hashing of executables, or keyring calls via `tokio::task::spawn_blocking` (or async `tokio::fs`) when invoked inside daemon/runtime tasks.
+2. **Preserve `Mux v3` protocol contracts**: Keep frame header layout and channel parity (`0` control, odd `ClientData`, even `DaemonBroker`) strictly compatible with `ra-proto` wire tests.
+3. **Never leak secrets**: Route sensitive strings through `RedactOnDebug` helpers and test `audit.jsonl` / tracing output against accidental credential logging.
+4. **Harden SSH arguments**: Always build OpenSSH commands through `ra-ssh`'s argument builders (`BatchMode`, `ControlMaster=no`, explicit `-L` only on user-initiated `auth login`).
+5. **Respect TUI snapshot coverage**: When modifying `TranscriptView`, `/usage`, welcome cards, or overlay layouts in `ra-tui`, inspect and update insta/snapshot tests cleanly via verified behavior rather than disabling assertions.

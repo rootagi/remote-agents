@@ -122,6 +122,45 @@ pub fn render_event(ev: &SequencedEvent, json_mode: bool) {
         NormalizedSessionEvent::BrokerDisconnected { message } => {
             eprintln!("\n[broker] {}", sanitize_terminal_text(message));
         }
+        NormalizedSessionEvent::AvailableCommandsUpdated { commands } => {
+            if !commands.is_empty() {
+                let names = commands
+                    .iter()
+                    .map(|c| format!("/{}", c.name.trim_start_matches('/')))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                eprintln!("[commands] {}", sanitize_terminal_text(&names));
+            }
+        }
+        NormalizedSessionEvent::CurrentModeUpdated { mode_id } => {
+            eprintln!("[mode] {}", sanitize_terminal_text(mode_id));
+        }
+        NormalizedSessionEvent::ConfigOptionsUpdated { options } => {
+            if !options.is_empty() {
+                let summary = options
+                    .iter()
+                    .map(|o| format!("{}={}", o.config_id, o.current_value))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                eprintln!("[config] {}", sanitize_terminal_text(&summary));
+            }
+        }
+        NormalizedSessionEvent::UsageUpdated {
+            used_tokens,
+            context_size,
+            ..
+        } => {
+            eprintln!("[usage] {used_tokens}/{context_size} tokens");
+        }
+        NormalizedSessionEvent::ToolCallDiff { diffs, .. } => {
+            for diff in diffs {
+                println!("[diff] {}", sanitize_terminal_text(&diff.path));
+            }
+        }
+        NormalizedSessionEvent::ToolCallOutputDelta { text, .. } => {
+            print!("{}", sanitize_terminal_text(text));
+            let _ = std::io::stdout().flush();
+        }
     }
 }
 

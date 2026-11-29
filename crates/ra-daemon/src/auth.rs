@@ -19,7 +19,10 @@ pub async fn probe_auth_status(
         .as_ref()
         .map(|a| a.auth_hint.clone())
         .unwrap_or_else(|| "Configure provider credentials on the remote host".to_string());
-    let login_command = builtin.as_ref().and_then(|a| a.login_command.clone());
+    let home = probed_env
+        .get("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
 
     let present_env: Vec<String> = env_allowlist
         .iter()
@@ -27,10 +30,17 @@ pub async fn probe_auth_status(
         .cloned()
         .collect();
 
-    let home = probed_env
-        .get("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"));
+    let login_command = builtin
+        .as_ref()
+        .and_then(|a| a.login_command.clone())
+        .map(|cmd| {
+            let mut resolved = resolve_login_command(agent_id, cmd, &home, probed_env);
+            if agent_id == "codex" {
+                // Default to `codex login` (browser OAuth via SSH -L 1455); `ra-cli` adds `--device-auth` when headless.
+                resolved.retain(|arg| arg != "--device-auth");
+            }
+            resolved
+        });
 
     let present_files: Vec<String> = known_credential_paths(agent_id, &home)
         .into_iter()
@@ -141,6 +151,49 @@ fn provider_logout_command(agent_id: &str) -> Option<(&'static str, &'static [&'
         "codex" => Some(("codex", &["logout"])),
         _ => None,
     }
+}
+
+/// Resolve a bare login binary (e.g. `codex`) via `PATH`, managed agent installs,
+/// `~/.local/bin`, or npm's `_npx` cache (`~/.npm/_npx/*/node_modules/.bin/`).
+fn resolve_login_command(
+    agent_id: &str,
+    mut cmd: Vec<String>,
+    home: &Path,
+    probed_env: &HashMap<String, String>,
+) -> Vec<String> {
+    let Some(bin) = cmd.first() else {
+        return cmd;
+    };
+    if Path::new(bin).components().count() > 1 {
+        return cmd;
+    }
+    if let Some(found) = resolve_command_in_env(bin, probed_env) {
+        cmd[0] = found.display().to_string();
+        return cmd;
+    }
+    let direct_candidates = [
+        home.join(".local/share/remote-agents/agents")
+            .join(agent_id)
+            .join("node_modules/.bin")
+            .join(bin),
+        home.join(".local/bin").join(bin),
+    ];
+    for candidate in direct_candidates {
+        if candidate.is_file() {
+            cmd[0] = candidate.display().to_string();
+            return cmd;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(home.join(".npm/_npx")) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("node_modules/.bin").join(bin);
+            if candidate.is_file() {
+                cmd[0] = candidate.display().to_string();
+                return cmd;
+            }
+        }
+    }
+    cmd
 }
 
 #[cfg(test)]

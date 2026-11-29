@@ -345,3 +345,125 @@ fn worktree_entry_and_broker_endpoint_and_attachment_ref_compatibility() {
         AcpProtocolPreference::Auto
     );
 }
+
+#[test]
+fn config_options_modes_extended_usage_and_daemon_sha256_roundtrip_and_compat() {
+    use ra_proto::{
+        DaemonStatusInfo, HostEnvStatus, SessionConfigChoice, SessionConfigOptionSummary,
+    };
+
+    let sid = Uuid::nil();
+    let opt = SessionConfigOptionSummary {
+        config_id: "model".into(),
+        name: "Model".into(),
+        description: Some("Select active model".into()),
+        category: Some("model".into()),
+        current_value: "gpt-5.4".into(),
+        choices: vec![
+            SessionConfigChoice {
+                value: "gpt-5.4".into(),
+                name: "GPT-5.4".into(),
+                description: Some("Flagship".into()),
+                group: Some("OpenAI".into()),
+            },
+            SessionConfigChoice {
+                value: "gpt-5.3-codex".into(),
+                name: "GPT-5.3 Codex".into(),
+                description: None,
+                group: None,
+            },
+        ],
+    };
+
+    // SessionSetConfigOption & SessionSetMode RPC roundtrip via postcard
+    let set_cfg = DaemonRequest::SessionSetConfigOption {
+        session_id: sid,
+        config_id: "model".into(),
+        value: "gpt-5.4".into(),
+    };
+    let env = RpcEnvelope {
+        request_id: 90,
+        request: set_cfg.clone(),
+    };
+    let frame = MuxFrame::encode(0, FrameType::ControlRequest, &env).unwrap();
+    assert_eq!(frame.decode::<RpcEnvelope>().unwrap().request, set_cfg);
+
+    let set_mode = DaemonRequest::SessionSetMode {
+        session_id: sid,
+        mode_id: "accept_edits".into(),
+    };
+    let env_m = RpcEnvelope {
+        request_id: 91,
+        request: set_mode.clone(),
+    };
+    let frame_m = MuxFrame::encode(0, FrameType::ControlRequest, &env_m).unwrap();
+    assert_eq!(frame_m.decode::<RpcEnvelope>().unwrap().request, set_mode);
+
+    let cfg_resp = DaemonResponse::SessionConfigOptions {
+        options: vec![opt.clone()],
+    };
+    let reply = RpcReply {
+        request_id: 90,
+        response: Ok(cfg_resp.clone()),
+    };
+    let rf = MuxFrame::encode(0, FrameType::ControlResponse, &reply).unwrap();
+    assert_eq!(rf.decode::<RpcReply>().unwrap().response.unwrap(), cfg_resp);
+
+    // ConfigOptionsUpdated + extended UsageUpdated postcard roundtrip
+    let events = [
+        NormalizedSessionEvent::ConfigOptionsUpdated { options: vec![opt] },
+        NormalizedSessionEvent::UsageUpdated {
+            used_tokens: 42_000,
+            context_size: 200_000,
+            cost_amount: Some("0.18".into()),
+            cost_currency: Some("USD".into()),
+            input_tokens: Some(30_000),
+            output_tokens: Some(12_000),
+            cached_input_tokens: Some(18_000),
+            reasoning_tokens: Some(4_500),
+            rate_limit_summary: Some("5h: 82% left · weekly: 94% left".into()),
+        },
+    ];
+    for ev in events {
+        let se = SequencedEvent {
+            session_id: sid,
+            seq: 1,
+            timestamp_ms: 1000,
+            event: ev,
+        };
+        let ef = MuxFrame::encode(0, FrameType::SessionEvent, &se).unwrap();
+        assert_eq!(ef.decode::<SequencedEvent>().unwrap(), se);
+    }
+
+    // Legacy JSON without binary_sha256 or extended UsageUpdated fields still deserializes cleanly
+    let legacy_status = serde_json::json!({
+        "daemon_version": "0.1.0",
+        "host_id": "abc123",
+        "hostname": "quest",
+        "uid": 1000,
+        "pid": 1234,
+        "socket_path": "/tmp/d.sock",
+        "active_sessions": 0,
+        "env_status": HostEnvStatus {
+            linger_enabled: Some(true),
+            kill_user_processes: Some(false),
+            node_version: Some("v22.0.0".into()),
+            shell: "/bin/bash".into(),
+        }
+    });
+    let parsed_status: DaemonStatusInfo = serde_json::from_value(legacy_status).unwrap();
+    assert_eq!(parsed_status.binary_sha256, None);
+
+    let legacy_usage = r#"{"UsageUpdated":{"used_tokens":100,"context_size":1000}}"#;
+    let parsed_usage: NormalizedSessionEvent = serde_json::from_str(legacy_usage).unwrap();
+    assert!(matches!(
+        parsed_usage,
+        NormalizedSessionEvent::UsageUpdated {
+            used_tokens: 100,
+            context_size: 1000,
+            input_tokens: None,
+            rate_limit_summary: None,
+            ..
+        }
+    ));
+}
