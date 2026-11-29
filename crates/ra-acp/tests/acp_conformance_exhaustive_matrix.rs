@@ -294,6 +294,8 @@ async fn native_codex_full_lifecycle_approval_interrupt_resume_and_crash() {
         resume_upstream_session_id: None,
         broker_providers: vec![],
         native_codex: true,
+        remote_backend: None,
+        mcp_servers: vec![],
     };
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -383,6 +385,8 @@ async fn native_codex_full_lifecycle_approval_interrupt_resume_and_crash() {
         resume_upstream_session_id: Some("th-prev-99".into()),
         broker_providers: vec![],
         native_codex: true,
+        remote_backend: None,
+        mcp_servers: vec![],
     };
     let (ev_tx2, mut ev_rx2) = mpsc::unbounded_channel();
     let h2 = AcpAgentHandle::spawn_and_start(resume_spec, ev_tx2)
@@ -426,6 +430,8 @@ async fn native_codex_full_lifecycle_approval_interrupt_resume_and_crash() {
         resume_upstream_session_id: None,
         broker_providers: vec![],
         native_codex: true,
+        remote_backend: None,
+        mcp_servers: vec![],
     };
     let (ev_tx3, mut ev_rx3) = mpsc::unbounded_channel();
     let h3 = AcpAgentHandle::spawn_and_start(crash_spec, ev_tx3)

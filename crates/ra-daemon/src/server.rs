@@ -3,6 +3,9 @@ use crate::audit::AuditLog;
 use crate::auth::{logout_provider, probe_auth_status};
 use crate::broker::{BrokerChannelTable, BrokerManager, ClientBrokerLink, dispatch_broker_frame};
 use crate::installer::install_agent_on_host;
+use crate::remote_exec::{
+    RemotePtyManager, remote_fs_list, remote_fs_read, remote_fs_search, remote_fs_write,
+};
 use crate::session_mgr::SessionManager;
 use crate::store::SessionStore;
 use crate::supervisor::{inspect_host_env, probe_login_env};
@@ -135,6 +138,7 @@ pub async fn run_daemon_server_with_config(
     let broker = Arc::new(BrokerManager::new());
     let attachments = Arc::new(AttachmentManager::new(attachments_dir));
     let worktrees = Arc::new(WorktreeManager::new(worktrees_dir));
+    let remote_ptys = Arc::new(RemotePtyManager::new());
 
     let probed_env = probe_login_env().await;
     let env_status = inspect_host_env(&probed_env).await;
@@ -193,6 +197,7 @@ pub async fn run_daemon_server_with_config(
         broker,
         attachments,
         worktrees,
+        remote_ptys,
         audit,
         socket_path: socket_path.clone(),
         host_id,
@@ -234,6 +239,7 @@ pub async fn run_daemon_server_with_config(
         }
     }
 
+    ctx.remote_ptys.kill_all().await;
     ctx.mgr.ephemeral_auth().cleanup_all().await;
     let _ = std::fs::remove_file(&socket_path);
     Ok(())
@@ -310,6 +316,7 @@ struct DaemonContext {
     broker: Arc<BrokerManager>,
     attachments: Arc<AttachmentManager>,
     worktrees: Arc<WorktreeManager>,
+    remote_ptys: Arc<RemotePtyManager>,
     audit: Arc<AuditLog>,
     socket_path: PathBuf,
     host_id: String,
@@ -350,6 +357,7 @@ where
         Arc::new(Mutex::new(HashMap::new()));
     let broker_channels: BrokerChannelTable = Arc::new(Mutex::new(HashMap::new()));
     let next_even_channel = Arc::new(AtomicU32::new(2));
+    let mut client_stream_routes: HashMap<u32, ClientStreamRoute> = HashMap::new();
 
     while let Some(frame) = read_frame(&mut reader).await? {
         match frame.frame_type {
@@ -387,45 +395,161 @@ where
                 ChannelKind::DaemonBroker => {
                     let _ = dispatch_broker_frame(&broker_channels, &frame).await;
                 }
-                ChannelKind::ClientData => {
-                    ctx.attachments
-                        .handle_stream_open(frame.channel_id, &frame)
-                        .await;
-                }
+                ChannelKind::ClientData => match frame.decode::<ra_proto::StreamOpenMeta>() {
+                    Ok(ra_proto::StreamOpenMeta::AttachmentUpload { .. }) => {
+                        client_stream_routes
+                            .insert(frame.channel_id, ClientStreamRoute::Attachment);
+                        ctx.attachments
+                            .handle_stream_open(frame.channel_id, &frame)
+                            .await;
+                    }
+                    Ok(ra_proto::StreamOpenMeta::RemotePty { pty_id }) => {
+                        match ctx.remote_ptys.attach_stream(pty_id).await {
+                            Ok((initial, mut rx)) => {
+                                client_stream_routes
+                                    .insert(frame.channel_id, ClientStreamRoute::RemotePty(pty_id));
+                                let ch = frame.channel_id;
+                                let tx = out_tx.clone();
+                                tokio::spawn(async move {
+                                    if !initial.is_empty()
+                                        && let Ok(f) =
+                                            MuxFrame::raw(ch, FrameType::StreamData, initial)
+                                    {
+                                        let _ = tx.send(f);
+                                    }
+                                    while let Some(chunk) = rx.recv().await {
+                                        if let Ok(f) =
+                                            MuxFrame::raw(ch, FrameType::StreamData, chunk)
+                                            && tx.send(f).is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    if let Ok(close) =
+                                        MuxFrame::raw(ch, FrameType::StreamClose, Vec::new())
+                                    {
+                                        let _ = tx.send(close);
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                if let Ok(ef) = MuxFrame::encode(
+                                    frame.channel_id,
+                                    FrameType::StreamError,
+                                    &err.to_string(),
+                                ) {
+                                    let _ = out_tx.send(ef);
+                                }
+                            }
+                        }
+                    }
+                    Ok(ra_proto::StreamOpenMeta::TcpTunnel { remote_port, .. }) => {
+                        let ch = frame.channel_id;
+                        let tx = out_tx.clone();
+                        let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                        client_stream_routes.insert(ch, ClientStreamRoute::TcpTunnel(in_tx));
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                            match tokio::net::TcpStream::connect(("127.0.0.1", remote_port)).await {
+                                Ok(stream) => {
+                                    let (mut r, mut w) = stream.into_split();
+                                    let writer = tokio::spawn(async move {
+                                        while let Some(chunk) = in_rx.recv().await {
+                                            if w.write_all(&chunk).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        let _ = w.shutdown().await;
+                                    });
+                                    let mut buf = vec![0u8; 32 * 1024];
+                                    loop {
+                                        match r.read(&mut buf).await {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => {
+                                                if let Ok(f) = MuxFrame::raw(
+                                                    ch,
+                                                    FrameType::StreamData,
+                                                    buf[..n].to_vec(),
+                                                ) && tx.send(f).is_err()
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    writer.abort();
+                                    if let Ok(close) =
+                                        MuxFrame::raw(ch, FrameType::StreamClose, Vec::new())
+                                    {
+                                        let _ = tx.send(close);
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Ok(ef) = MuxFrame::encode(
+                                        ch,
+                                        FrameType::StreamError,
+                                        &format!(
+                                            "failed connecting to remote 127.0.0.1:{remote_port}: {err}"
+                                        ),
+                                    ) {
+                                        let _ = tx.send(ef);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    _ => {}
+                },
                 ChannelKind::Control => {}
             },
             FrameType::StreamData => match ChannelKind::classify(frame.channel_id) {
                 ChannelKind::DaemonBroker => {
                     let _ = dispatch_broker_frame(&broker_channels, &frame).await;
                 }
-                ChannelKind::ClientData => {
-                    ctx.attachments
-                        .handle_stream_data(frame.channel_id, &frame.payload)
-                        .await;
-                }
+                ChannelKind::ClientData => match client_stream_routes.get(&frame.channel_id) {
+                    Some(ClientStreamRoute::RemotePty(pty_id)) => {
+                        let _ = ctx.remote_ptys.write_input(*pty_id, frame.payload).await;
+                    }
+                    Some(ClientStreamRoute::TcpTunnel(tx)) => {
+                        let _ = tx.send(frame.payload);
+                    }
+                    Some(ClientStreamRoute::Attachment) | None => {
+                        ctx.attachments
+                            .handle_stream_data(frame.channel_id, &frame.payload)
+                            .await;
+                    }
+                },
                 ChannelKind::Control => {}
             },
             FrameType::StreamClose => match ChannelKind::classify(frame.channel_id) {
                 ChannelKind::DaemonBroker => {
                     let _ = dispatch_broker_frame(&broker_channels, &frame).await;
                 }
-                ChannelKind::ClientData => {
-                    ctx.attachments.handle_stream_close(frame.channel_id).await;
-                }
+                ChannelKind::ClientData => match client_stream_routes.remove(&frame.channel_id) {
+                    Some(ClientStreamRoute::RemotePty(_))
+                    | Some(ClientStreamRoute::TcpTunnel(_)) => {}
+                    Some(ClientStreamRoute::Attachment) | None => {
+                        ctx.attachments.handle_stream_close(frame.channel_id).await;
+                    }
+                },
                 ChannelKind::Control => {}
             },
             FrameType::StreamError => match ChannelKind::classify(frame.channel_id) {
                 ChannelKind::DaemonBroker => {
                     let _ = dispatch_broker_frame(&broker_channels, &frame).await;
                 }
-                ChannelKind::ClientData => {
-                    let reason = frame
-                        .decode::<String>()
-                        .unwrap_or_else(|_| "upload aborted".into());
-                    ctx.attachments
-                        .handle_stream_error(frame.channel_id, reason)
-                        .await;
-                }
+                ChannelKind::ClientData => match client_stream_routes.remove(&frame.channel_id) {
+                    Some(ClientStreamRoute::RemotePty(_))
+                    | Some(ClientStreamRoute::TcpTunnel(_)) => {}
+                    Some(ClientStreamRoute::Attachment) | None => {
+                        let reason = frame
+                            .decode::<String>()
+                            .unwrap_or_else(|_| "upload aborted".into());
+                        ctx.attachments
+                            .handle_stream_error(frame.channel_id, reason)
+                            .await;
+                    }
+                },
                 ChannelKind::Control => {}
             },
             FrameType::Pong | FrameType::ControlResponse | FrameType::SessionEvent => {}
@@ -866,21 +990,101 @@ async fn dispatch_request(
             ctx.mgr.ephemeral_auth().cleanup_session(session_id).await;
             Ok(DaemonResponse::Ack)
         }
-        DaemonRequest::RemoteFsRead { .. }
-        | DaemonRequest::RemoteFsWrite { .. }
-        | DaemonRequest::RemoteFsList { .. }
-        | DaemonRequest::RemoteFsSearch { .. }
-        | DaemonRequest::RemotePtySpawn { .. }
-        | DaemonRequest::RemotePtyOutput { .. }
-        | DaemonRequest::RemotePtyWait { .. }
-        | DaemonRequest::RemotePtyResize { .. }
-        | DaemonRequest::RemotePtyKill { .. }
-        | DaemonRequest::RemotePtyRelease { .. }
-        | DaemonRequest::SessionListPorts { .. } => Err(WireError::new(
+        DaemonRequest::RemoteFsRead {
+            workspace,
+            path,
+            offset,
+            limit,
+            additional_directories,
+            allow_outside,
+        } => {
+            let (bytes, truncated) = remote_fs_read(
+                workspace,
+                path,
+                offset,
+                limit,
+                additional_directories,
+                allow_outside,
+            )
+            .await?;
+            Ok(DaemonResponse::RemoteFsContent { bytes, truncated })
+        }
+        DaemonRequest::RemoteFsWrite {
+            workspace,
+            path,
+            bytes,
+            create_dirs,
+            additional_directories,
+        } => {
+            remote_fs_write(workspace, path, bytes, create_dirs, additional_directories).await?;
+            Ok(DaemonResponse::Ack)
+        }
+        DaemonRequest::RemoteFsList {
+            workspace,
+            path,
+            max_entries,
+        } => {
+            let entries = remote_fs_list(workspace, path, max_entries).await?;
+            Ok(DaemonResponse::RemoteFsEntries { entries })
+        }
+        DaemonRequest::RemoteFsSearch {
+            workspace,
+            query,
+            limit,
+        } => {
+            let matches = remote_fs_search(workspace, query, limit).await;
+            Ok(DaemonResponse::WorkspaceFileSearchResult { matches })
+        }
+        DaemonRequest::RemotePtySpawn {
+            cwd,
+            command,
+            args,
+            env,
+            cols,
+            rows,
+        } => {
+            let pty_id = ctx
+                .remote_ptys
+                .spawn(cwd, command, args, env, cols, rows, ctx.mgr.probed_env())
+                .await?;
+            Ok(DaemonResponse::RemotePtySpawned { pty_id })
+        }
+        DaemonRequest::RemotePtyOutput { pty_id } => {
+            let snap = ctx.remote_ptys.output(pty_id).await?;
+            Ok(DaemonResponse::RemotePtyOutputResult {
+                output: snap.output,
+                truncated: snap.truncated,
+                exit_code: snap.exit_code,
+                signal: snap.signal,
+            })
+        }
+        DaemonRequest::RemotePtyWait { pty_id, timeout_ms } => {
+            let (exit_code, signal) = ctx.remote_ptys.wait_for_exit(pty_id, timeout_ms).await?;
+            Ok(DaemonResponse::RemotePtyExit { exit_code, signal })
+        }
+        DaemonRequest::RemotePtyResize { pty_id, cols, rows } => {
+            ctx.remote_ptys.resize(pty_id, cols, rows).await?;
+            Ok(DaemonResponse::Ack)
+        }
+        DaemonRequest::RemotePtyKill { pty_id } => {
+            ctx.remote_ptys.kill(pty_id).await?;
+            Ok(DaemonResponse::Ack)
+        }
+        DaemonRequest::RemotePtyRelease { pty_id } => {
+            ctx.remote_ptys.release(pty_id).await?;
+            Ok(DaemonResponse::Ack)
+        }
+        DaemonRequest::SessionListPorts { .. } => Err(WireError::new(
             ra_proto::WireErrorCode::Internal,
             "RPC handler not yet wired on this daemon build",
         )),
     }
+}
+
+enum ClientStreamRoute {
+    Attachment,
+    RemotePty(Uuid),
+    TcpTunnel(mpsc::UnboundedSender<Vec<u8>>),
 }
 
 fn verify_peer_uid(stream: &UnixStream) -> bool {

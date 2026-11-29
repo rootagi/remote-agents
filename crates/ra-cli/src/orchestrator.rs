@@ -267,6 +267,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 &mut cfg,
                 &mut ctx,
                 &paths,
+                cli.config.clone(),
                 args,
                 cli.batch,
                 cli.json,
@@ -290,12 +291,14 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 attach_files: args.attach_files,
                 native_codex: args.native_codex,
                 yes: args.yes,
+                teleport: args.teleport,
                 prompt: args.prompt,
             };
             run_start_flow(
                 &mut cfg,
                 &mut ctx,
                 &paths,
+                cli.config.clone(),
                 start,
                 cli.batch,
                 cli.json,
@@ -633,6 +636,16 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 println!("Stopped remote-agentsd on `{target_host}`.");
             }
         },
+        Commands::InternalMcpBridge { host, workspace } => {
+            crate::teleport::run_internal_mcp_bridge(
+                &cfg,
+                &host,
+                &workspace,
+                cli.batch,
+                ssh_backend,
+            )
+            .await?;
+        }
     }
 
     Ok(())
@@ -660,6 +673,7 @@ async fn run_start_flow(
     cfg: &mut AppConfig,
     ctx: &mut LocalContext,
     paths: &AppPaths,
+    config_path: Option<PathBuf>,
     args: StartArgs,
     batch: bool,
     json_mode: bool,
@@ -680,6 +694,31 @@ async fn run_start_flow(
         .protocol
         .map(AcpProtocolPreference::from)
         .unwrap_or(cfg.defaults.protocol_preference);
+
+    let use_teleport =
+        args.teleport || cfg.defaults.execution_mode == ra_config::ExecutionMode::Teleport;
+    if use_teleport {
+        return crate::teleport::run_teleport_session(
+            cfg,
+            crate::teleport::TeleportRunParams {
+                agent: target.agent,
+                host_alias: target.host_alias,
+                workspace: target.workspace,
+                additional_dirs: args.additional_dirs,
+                permission_mode: target.permission_mode,
+                protocol_preference: protocol_pref,
+                worktree: args.worktree,
+                branch: args.branch,
+                one_shot_prompt: args.prompt,
+                batch,
+                json_mode,
+                ssh_backend,
+                config_path,
+            },
+        )
+        .await;
+    }
+
     let mut auth_mode: AuthMode = args
         .auth_mode
         .map(AuthMode::from)

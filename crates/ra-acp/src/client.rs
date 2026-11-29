@@ -10,7 +10,9 @@ use ra_proto::{
     PermissionDecision, PermissionMode, SessionConfigOptionSummary,
 };
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{
     Arc, Mutex,
@@ -59,7 +61,77 @@ pub struct AcpPromptAttachment {
     pub image_base64: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+/// Stdio MCP server injected into ACP `session/new` / `session/load` (e.g. `--teleport` bridge).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpStdioServerSpec {
+    pub name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Output snapshot returned by `RemoteWorkspaceBackend::terminal_output`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTerminalOutput {
+    pub output: String,
+    pub truncated: bool,
+    pub exit_code: Option<i32>,
+    pub signal: Option<String>,
+}
+
+/// Exit status returned by `RemoteWorkspaceBackend::wait_for_terminal_exit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTerminalExit {
+    pub exit_code: Option<i32>,
+    pub signal: Option<String>,
+}
+
+/// Client-side execution backend for `--teleport` mode, forwarding ACP `fs/*` and `terminal/*`
+/// requests from a local agent process over `Mux v3` to `remote-agentsd`.
+pub trait RemoteWorkspaceBackend: Send + Sync {
+    fn read_text_file(
+        &self,
+        path: String,
+        line: Option<u32>,
+        limit: Option<u32>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>>;
+
+    fn write_text_file(
+        &self,
+        path: String,
+        content: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+
+    fn create_terminal(
+        &self,
+        cwd: Option<String>,
+        command: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>>;
+
+    fn terminal_output(
+        &self,
+        terminal_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteTerminalOutput, String>> + Send + '_>>;
+
+    fn wait_for_terminal_exit(
+        &self,
+        terminal_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteTerminalExit, String>> + Send + '_>>;
+
+    fn kill_terminal(
+        &self,
+        terminal_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+
+    fn release_terminal(
+        &self,
+        terminal_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+}
+
+#[derive(Clone)]
 pub struct AcpLaunchSpec {
     pub agent_id: String,
     pub command: String,
@@ -72,6 +144,29 @@ pub struct AcpLaunchSpec {
     pub resume_upstream_session_id: Option<String>,
     pub broker_providers: Vec<AcpProviderEndpoint>,
     pub native_codex: bool,
+    pub remote_backend: Option<Arc<dyn RemoteWorkspaceBackend>>,
+    pub mcp_servers: Vec<McpStdioServerSpec>,
+}
+
+impl std::fmt::Debug for AcpLaunchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpLaunchSpec")
+            .field("agent_id", &self.agent_id)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("additional_directories", &self.additional_directories)
+            .field("permission_mode", &self.permission_mode)
+            .field("protocol_preference", &self.protocol_preference)
+            .field(
+                "resume_upstream_session_id",
+                &self.resume_upstream_session_id,
+            )
+            .field("native_codex", &self.native_codex)
+            .field("has_remote_backend", &self.remote_backend.is_some())
+            .field("mcp_servers", &self.mcp_servers)
+            .finish()
+    }
 }
 
 pub(crate) enum ControlCommand {
@@ -397,6 +492,8 @@ async fn spawn_with_v1(
     let resume_id = spec.resume_upstream_session_id.clone();
     let broker_providers = spec.broker_providers.clone();
     let permission_mode = spec.permission_mode;
+    let remote_backend = spec.remote_backend.clone();
+    let mcp_servers = spec.mcp_servers.clone();
     let initialized = Arc::new(AtomicBool::new(false));
     let init_flag = Arc::clone(&initialized);
     let (exited_tx, mut exited_rx) = tokio::sync::watch::channel(false);
@@ -409,6 +506,15 @@ async fn spawn_with_v1(
         exited_tx,
         kill_rx,
     );
+
+    let rb_read = remote_backend.clone();
+    let rb_write = remote_backend.clone();
+    let rb_term_create = remote_backend.clone();
+    let rb_term_out = remote_backend.clone();
+    let rb_term_wait = remote_backend.clone();
+    let rb_term_kill = remote_backend.clone();
+    let rb_term_rel = remote_backend.clone();
+    let advertise_remote_caps = remote_backend.is_some();
 
     tokio::spawn(async move {
         let streams = ByteStreams::new(stdin.compat_write(), stdout.compat());
@@ -425,6 +531,132 @@ async fn spawn_with_v1(
                     Ok(())
                 },
                 agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                async move |req: v1::schema::ReadTextFileRequest, responder, _cx| {
+                    let Some(backend) = rb_read.as_ref() else {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::method_not_found());
+                    };
+                    match backend
+                        .read_text_file(req.path.display().to_string(), req.line, req.limit)
+                        .await
+                    {
+                        Ok(content) => {
+                            responder.respond(v1::schema::ReadTextFileResponse::new(content))
+                        }
+                        Err(err) => responder.respond_with_internal_error(err),
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: v1::schema::WriteTextFileRequest, responder, _cx| {
+                    let Some(backend) = rb_write.as_ref() else {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::method_not_found());
+                    };
+                    match backend
+                        .write_text_file(req.path.display().to_string(), req.content)
+                        .await
+                    {
+                        Ok(()) => responder.respond(v1::schema::WriteTextFileResponse::new()),
+                        Err(err) => responder.respond_with_internal_error(err),
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: v1::schema::CreateTerminalRequest, responder, _cx| {
+                    let Some(backend) = rb_term_create.as_ref() else {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::method_not_found());
+                    };
+                    let cwd = req.cwd.map(|p| p.display().to_string());
+                    let env: Vec<(String, String)> =
+                        req.env.into_iter().map(|e| (e.name, e.value)).collect();
+                    match backend
+                        .create_terminal(cwd, req.command, req.args, env)
+                        .await
+                    {
+                        Ok(tid) => responder.respond(v1::schema::CreateTerminalResponse::new(tid)),
+                        Err(err) => responder.respond_with_internal_error(err),
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: v1::schema::TerminalOutputRequest, responder, _cx| {
+                    let Some(backend) = rb_term_out.as_ref() else {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::method_not_found());
+                    };
+                    match backend.terminal_output(req.terminal_id.0.to_string()).await {
+                        Ok(out) => {
+                            let mut resp =
+                                v1::schema::TerminalOutputResponse::new(out.output, out.truncated);
+                            if out.exit_code.is_some() || out.signal.is_some() {
+                                let status = v1::schema::TerminalExitStatus::new()
+                                    .exit_code(out.exit_code.and_then(|c| u32::try_from(c).ok()))
+                                    .signal(out.signal);
+                                resp = resp.exit_status(status);
+                            }
+                            responder.respond(resp)
+                        }
+                        Err(err) => responder.respond_with_internal_error(err),
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: v1::schema::WaitForTerminalExitRequest, responder, _cx| {
+                    let Some(backend) = rb_term_wait.as_ref() else {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::method_not_found());
+                    };
+                    match backend
+                        .wait_for_terminal_exit(req.terminal_id.0.to_string())
+                        .await
+                    {
+                        Ok(exit) => {
+                            let status = v1::schema::TerminalExitStatus::new()
+                                .exit_code(exit.exit_code.and_then(|c| u32::try_from(c).ok()))
+                                .signal(exit.signal);
+                            responder.respond(v1::schema::WaitForTerminalExitResponse::new(status))
+                        }
+                        Err(err) => responder.respond_with_internal_error(err),
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: v1::schema::KillTerminalRequest, responder, _cx| {
+                    let Some(backend) = rb_term_kill.as_ref() else {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::method_not_found());
+                    };
+                    match backend.kill_terminal(req.terminal_id.0.to_string()).await {
+                        Ok(()) => responder.respond(v1::schema::KillTerminalResponse::new()),
+                        Err(err) => responder.respond_with_internal_error(err),
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: v1::schema::ReleaseTerminalRequest, responder, _cx| {
+                    let Some(backend) = rb_term_rel.as_ref() else {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::method_not_found());
+                    };
+                    match backend
+                        .release_terminal(req.terminal_id.0.to_string())
+                        .await
+                    {
+                        Ok(()) => responder.respond(v1::schema::ReleaseTerminalResponse::new()),
+                        Err(err) => responder.respond_with_internal_error(err),
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
                 async move |req: v1::schema::RequestPermissionRequest, responder, _cx| {
@@ -479,8 +711,16 @@ async fn spawn_with_v1(
                 agent_client_protocol::on_receive_request!(),
             )
             .connect_with(streams, async |cx| {
+                let mut client_caps = v1::schema::ClientCapabilities::new();
+                if advertise_remote_caps {
+                    client_caps = client_caps
+                        .fs(v1::schema::FileSystemCapabilities::new()
+                            .read_text_file(true)
+                            .write_text_file(true))
+                        .terminal(true);
+                }
                 let init_req = v1::schema::InitializeRequest::new(ProtocolVersion::V1)
-                    .client_capabilities(v1::schema::ClientCapabilities::new())
+                    .client_capabilities(client_caps)
                     .client_info(
                         v1::schema::Implementation::new(
                             "remote-agentsd",
@@ -491,6 +731,22 @@ async fn spawn_with_v1(
                 let init_resp = cx.send_request(init_req).block_task().await?;
                 let summary = summarize_v1_capabilities(&init_resp);
 
+                let v1_mcps: Vec<v1::schema::McpServer> = mcp_servers
+                    .iter()
+                    .map(|m| {
+                        let env_vars: Vec<v1::schema::EnvVariable> = m
+                            .env
+                            .iter()
+                            .map(|(k, v)| v1::schema::EnvVariable::new(k.clone(), v.clone()))
+                            .collect();
+                        v1::schema::McpServer::Stdio(
+                            v1::schema::McpServerStdio::new(m.name.clone(), m.command.clone())
+                                .args(m.args.clone())
+                                .env(env_vars),
+                        )
+                    })
+                    .collect();
+
                 let (session_id, initial_config_options, initial_mode_id) =
                     if let Some(target_sid) = &resume_id {
                         if !summary.load_session {
@@ -500,11 +756,14 @@ async fn spawn_with_v1(
                             }
                             return Ok(());
                         }
-                        let req = v1::schema::LoadSessionRequest::new(
+                        let mut req = v1::schema::LoadSessionRequest::new(
                             target_sid.clone(),
                             cwd_clone.clone(),
                         )
                         .additional_directories(extra_dirs.clone());
+                        if !v1_mcps.is_empty() {
+                            req = req.mcp_servers(v1_mcps);
+                        }
                         let load_resp = cx.send_request(req).block_task().await?;
                         let opts = normalize_v1_config_options(
                             load_resp.config_options.as_deref().unwrap_or(&[]),
@@ -520,8 +779,11 @@ async fn spawn_with_v1(
                             mode_id,
                         )
                     } else {
-                        let req = v1::schema::NewSessionRequest::new(cwd_clone.clone())
+                        let mut req = v1::schema::NewSessionRequest::new(cwd_clone.clone())
                             .additional_directories(extra_dirs.clone());
+                        if !v1_mcps.is_empty() {
+                            req = req.mcp_servers(v1_mcps);
+                        }
                         let new_resp = cx.send_request(req).block_task().await?;
                         let opts = normalize_v1_config_options(
                             new_resp.config_options.as_deref().unwrap_or(&[]),
@@ -712,6 +974,7 @@ async fn spawn_with_v2(
     let resume_id = spec.resume_upstream_session_id.clone();
     let broker_providers = spec.broker_providers.clone();
     let permission_mode = spec.permission_mode;
+    let mcp_servers = spec.mcp_servers.clone();
     let initialized = Arc::new(AtomicBool::new(false));
     let init_flag = Arc::clone(&initialized);
     let (exited_tx, mut exited_rx) = tokio::sync::watch::channel(false);
@@ -865,7 +1128,7 @@ async fn spawn_with_v2(
                     let opts = normalize_v2_config_options(&setup.response.config_options);
                     (setup.session, opts)
                 } else {
-                    let req = v2::schema::NewSessionRequest::new(cwd_clone.clone())
+                    let mut req = v2::schema::NewSessionRequest::new(cwd_clone.clone())
                         .additional_directories(
                             extra_dirs
                                 .iter()
@@ -873,6 +1136,29 @@ async fn spawn_with_v2(
                                 .map(Into::into)
                                 .collect::<Vec<v2::schema::AbsolutePath>>(),
                         );
+                    if !mcp_servers.is_empty() {
+                        let v2_mcps: Vec<v2::schema::McpServer> = mcp_servers
+                            .iter()
+                            .map(|m| {
+                                let env_vars: Vec<v2::schema::EnvVariable> = m
+                                    .env
+                                    .iter()
+                                    .map(|(k, v)| {
+                                        v2::schema::EnvVariable::new(k.clone(), v.clone())
+                                    })
+                                    .collect();
+                                v2::schema::McpServer::Stdio(
+                                    v2::schema::McpServerStdio::new(
+                                        m.name.clone(),
+                                        m.command.clone(),
+                                    )
+                                    .args(m.args.clone())
+                                    .env(env_vars),
+                                )
+                            })
+                            .collect();
+                        req = req.mcp_servers(v2_mcps);
+                    }
                     let setup = cx
                         .build_session_from(req)
                         .start_session()
@@ -1095,6 +1381,8 @@ async fn probe_v1(
         resume_upstream_session_id: None,
         broker_providers: Vec::new(),
         native_codex: false,
+        remote_backend: None,
+        mcp_servers: Vec::new(),
     };
     let mut child = spawn_agent_process(&spec)?;
     let stdin = child.stdin.take().ok_or(AcpError::ChannelClosed)?;
@@ -1148,6 +1436,8 @@ async fn probe_v2(
         resume_upstream_session_id: None,
         broker_providers: Vec::new(),
         native_codex: false,
+        remote_backend: None,
+        mcp_servers: Vec::new(),
     };
     let mut child = spawn_agent_process(&spec)?;
     let stdin = child.stdin.take().ok_or(AcpError::ChannelClosed)?;

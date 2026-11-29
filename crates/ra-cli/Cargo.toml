@@ -9,7 +9,7 @@ description = "Local CLI/TUI controller (`remote-agents`) for managing remote AC
 [features]
 default = []
 russh-transport = ["ra-ssh/russh-transport"]
-native-codex = []
+native-codex = ["ra-acp/native-codex"]
 
 [[bin]]
 name = "remote-agents"
@@ -26,6 +26,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util.workspace = true
+ra-acp.workspace = true
 ra-config.workspace = true
 ra-proto.workspace = true
 ra-tui.workspace = true

@@ -227,6 +227,14 @@ pub enum Commands {
         #[command(subcommand)]
         action: DaemonAction,
     },
+    /// Internal stdio MCP server bridging `--teleport` local agents to remote-agentsd over Mux v3
+    #[command(hide = true)]
+    InternalMcpBridge {
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        workspace: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -310,6 +318,9 @@ pub struct StartArgs {
     /// Auto-confirm interactive remote agent install / local-identity trust prompts
     #[arg(short = 'y', long)]
     pub yes: bool,
+    /// Run the agent locally on this machine while executing file & terminal tools on the SSH host (zero remote login / zero remote agent install)
+    #[arg(long)]
+    pub teleport: bool,
     /// Run a single non-interactive prompt and exit once the turn finishes
     #[arg(short, long)]
     pub prompt: Option<String>,
@@ -343,6 +354,9 @@ pub struct RunArgs {
     /// Auto-confirm interactive remote agent install / local-identity trust prompts
     #[arg(short = 'y', long)]
     pub yes: bool,
+    /// Run the agent locally on this machine while executing file & terminal tools on the SSH host (zero remote login / zero remote agent install)
+    #[arg(long)]
+    pub teleport: bool,
     /// Run a single non-interactive prompt and exit once the turn finishes
     #[arg(short, long)]
     pub prompt: Option<String>,

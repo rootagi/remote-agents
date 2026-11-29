@@ -4,6 +4,7 @@ pub mod client;
 pub mod doctor;
 pub mod orchestrator;
 pub mod secrets;
+pub mod teleport;
 pub mod tui;
 pub mod ui;
 

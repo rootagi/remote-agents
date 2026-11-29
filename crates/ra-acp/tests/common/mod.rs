@@ -531,6 +531,8 @@ impl MockAgentHarness {
             resume_upstream_session_id: None,
             broker_providers: Vec::new(),
             native_codex: false,
+            remote_backend: None,
+            mcp_servers: Vec::new(),
         }
     }
 

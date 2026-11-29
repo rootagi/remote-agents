@@ -316,6 +316,8 @@ impl SessionManager {
             resume_upstream_session_id: None,
             broker_providers,
             native_codex,
+            remote_backend: None,
+            mcp_servers: Vec::new(),
         };
 
         let handle = AcpAgentHandle::spawn_and_start(spec, event_tx.clone())
@@ -486,6 +488,8 @@ impl SessionManager {
             resume_upstream_session_id: Some(upstream_id),
             broker_providers: Vec::new(),
             native_codex,
+            remote_backend: None,
+            mcp_servers: Vec::new(),
         };
 
         let handle = AcpAgentHandle::spawn_and_start(spec, event_tx.clone())

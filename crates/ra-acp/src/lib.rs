@@ -7,6 +7,7 @@ pub mod normalize;
 pub use capabilities::{summarize_v1_capabilities, summarize_v2_capabilities};
 pub use client::{
     AcpAgentHandle, AcpError, AcpLaunchSpec, AcpPromptAttachment, AcpProviderEndpoint,
+    McpStdioServerSpec, RemoteTerminalExit, RemoteTerminalOutput, RemoteWorkspaceBackend,
     probe_agent_capabilities,
 };
 #[cfg(feature = "native-codex")]
