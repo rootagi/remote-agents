@@ -178,6 +178,7 @@ printf '%s\n' "$REPLAY" | grep -q "Chunk-4"
 echo "[6/6] Simulating remote-agentsd SIGKILL and verifying Interrupted -> resume recovery..."
 docker exec "$TARGET_CID" bash -lc 'pkill -9 -f "[r]emote-agentsd run" || true'
 sleep 0.5
-"$CLI_BIN" --config "$TMP_DIR/config.toml" resume "$SID" --host target-via-bastion --prompt "resumed-after-daemon-kill" | grep -q "Chunk-1"
+RESUMED="$("$CLI_BIN" --config "$TMP_DIR/config.toml" resume "$SID" --host target-via-bastion --prompt "resumed-after-daemon-kill")"
+printf '%s\n' "$RESUMED" | grep -q "Chunk-1"
 "$CLI_BIN" --config "$TMP_DIR/config.toml" daemon stop --host target-via-bastion
 echo "Bastion ProxyJump & SIGKILL E2E passed!"

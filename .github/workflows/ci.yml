@@ -58,8 +58,8 @@ jobs:
             cargo test -p ra-tui -- --test-threads=8
           fi
 
-      - name: Compile benchmarks
-        run: cargo bench -p ra-proto -p ra-daemon --no-run
+      - name: Check benchmarks compile
+        run: cargo check --benches -p ra-proto -p ra-daemon
 
   docker-e2e:
     name: Docker OpenSSH & Bastion E2E Harness
