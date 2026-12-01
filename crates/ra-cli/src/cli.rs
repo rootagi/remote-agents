@@ -260,6 +260,12 @@ pub enum Commands {
     },
     /// Run a headless non-interactive remote agent turn for CI/scripts (supports `--verify`, `--json`, `--auto-undo-on-fail`)
     Exec(ExecArgs),
+    /// Launch a Multi-Host Mesh session spanning localhost and multiple SSH hosts (`--mount <alias>:<host>:<path>`)
+    Mesh(MeshArgs),
+    /// Run multiple agents concurrently in isolated remote Git worktrees with `--verify` scoreboard and winner merge
+    Race(RaceArgs),
+    /// Start the Pocket Mission Control mobile web UI & push webhook gateway (ntfy / Telegram)
+    Gateway(GatewayArgs),
     /// Internal stdio MCP server bridging `--teleport` local agents to remote-agentsd over Mux v3
     #[command(hide = true)]
     InternalMcpBridge {
@@ -267,6 +273,12 @@ pub enum Commands {
         host: String,
         #[arg(long)]
         workspace: String,
+    },
+    /// Internal stdio MCP server (`ra-mesh`) bridging Multi-Host Mesh agents across local + SSH mounts
+    #[command(hide = true)]
+    InternalMeshMcpBridge {
+        #[arg(long = "mount", required = true)]
+        mounts: Vec<String>,
     },
 }
 
@@ -433,6 +445,85 @@ pub struct ExecArgs {
     pub attach_files: Vec<PathBuf>,
     #[arg(long)]
     pub native_codex: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MeshArgs {
+    /// Local agent to drive the Multi-Host Mesh session (e.g. `claude`, `codex`, `opencode`)
+    pub agent: String,
+    /// Mount specification (`local:.` or `<alias>:<host>:<path>`), repeatable
+    #[arg(long = "mount", required = true)]
+    pub mounts: Vec<String>,
+    #[arg(long, value_enum)]
+    pub permission: Option<PermissionArg>,
+    #[arg(long, value_enum)]
+    pub protocol: Option<ProtocolArg>,
+    /// Run a single non-interactive prompt across the mesh and exit
+    #[arg(short, long)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RaceArgs {
+    /// Remote SSH host alias where isolated worktrees will run
+    pub host: String,
+    /// Remote Git repository path (defaults to host's default_workspace)
+    pub workspace: Option<String>,
+    /// Comma-separated list of competing agents (e.g. `claude,codex,opencode`)
+    #[arg(long, value_delimiter = ',', required = true)]
+    pub agents: Vec<String>,
+    /// Prompt sent simultaneously to every contestant
+    #[arg(short, long)]
+    pub prompt: String,
+    /// Shell command executed in each contestant's worktree after its turn finishes
+    #[arg(long)]
+    pub verify: Option<String>,
+    /// Optional automatic self-repair turns when `--verify` fails
+    #[arg(long, default_value_t = 0)]
+    pub repair_turns: u8,
+    /// Optional per-contestant timeout in seconds
+    #[arg(long)]
+    pub timeout: Option<u64>,
+    /// Apply a specific contestant's diff into the main workspace without prompting
+    #[arg(long)]
+    pub pick: Option<String>,
+    /// Automatically apply the #1 ranked passing contestant's diff into the main workspace
+    #[arg(long)]
+    pub auto_apply_winner: bool,
+    /// Keep temporary race worktrees on disk after the race finishes
+    #[arg(long)]
+    pub keep_worktrees: bool,
+    #[arg(long, value_enum)]
+    pub permission: Option<PermissionArg>,
+    #[arg(long, value_enum)]
+    pub protocol: Option<ProtocolArg>,
+    #[arg(long, value_enum)]
+    pub auth_mode: Option<AuthModeArg>,
+}
+
+#[derive(Debug, Args)]
+pub struct GatewayArgs {
+    /// Remote SSH host alias to bridge
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Local or Tailscale IP:PORT bind address (defaults to loopback 127.0.0.1:8787)
+    #[arg(long, default_value = "127.0.0.1:8787")]
+    pub bind: String,
+    /// Explicit Bearer token (auto-generates a 256-bit random hex token if omitted)
+    #[arg(long)]
+    pub token: Option<String>,
+    /// Optional remote session UUID to attach immediately on startup
+    #[arg(long)]
+    pub session: Option<String>,
+    /// Optional ntfy.sh (or self-hosted webhook) URL for push approvals & turn notifications
+    #[arg(long)]
+    pub ntfy_url: Option<String>,
+    /// Optional Telegram Bot API token for push notifications
+    #[arg(long)]
+    pub telegram_bot_token: Option<String>,
+    /// Optional Telegram chat ID paired with `--telegram-bot-token`
+    #[arg(long)]
+    pub telegram_chat_id: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

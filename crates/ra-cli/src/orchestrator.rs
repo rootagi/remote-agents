@@ -911,6 +911,94 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
             )
             .await?;
         }
+        Commands::Mesh(args) => {
+            let agent = resolve_agent(&args.agent, &cfg.agents)
+                .ok_or_else(|| anyhow::anyhow!("unknown agent `{}`", args.agent))?;
+            let mounts: Vec<crate::mesh::MeshMountSpec> = args
+                .mounts
+                .iter()
+                .map(|m| crate::mesh::MeshMountSpec::parse(m))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            crate::mesh::run_mesh_session(
+                &cfg,
+                crate::mesh::MeshRunParams {
+                    agent,
+                    mounts,
+                    permission_mode: args
+                        .permission
+                        .map(Into::into)
+                        .unwrap_or(cfg.defaults.permission_mode),
+                    protocol_preference: args
+                        .protocol
+                        .map(Into::into)
+                        .unwrap_or(cfg.defaults.protocol_preference),
+                    one_shot_prompt: args.prompt,
+                    batch: cli.batch,
+                    json_mode: cli.json,
+                    ssh_backend,
+                    config_path: cli.config.clone(),
+                },
+            )
+            .await?;
+        }
+        Commands::Race(args) => {
+            crate::race::run_worktree_race(
+                &cfg,
+                crate::race::RaceRunParams {
+                    host_alias: args.host,
+                    workspace: args.workspace,
+                    agents: args.agents,
+                    prompt: args.prompt,
+                    verify: args.verify,
+                    repair_turns: args.repair_turns,
+                    timeout_secs: args.timeout,
+                    permission_mode: args
+                        .permission
+                        .map(Into::into)
+                        .unwrap_or(PermissionMode::AcceptEdits),
+                    protocol_preference: args
+                        .protocol
+                        .map(Into::into)
+                        .unwrap_or(cfg.defaults.protocol_preference),
+                    auth_mode: args
+                        .auth_mode
+                        .map(Into::into)
+                        .unwrap_or(cfg.defaults.auth_mode),
+                    pick: args.pick,
+                    auto_apply_winner: args.auto_apply_winner,
+                    keep_worktrees: args.keep_worktrees,
+                    json_mode: cli.json,
+                    batch: cli.batch,
+                    ssh_backend,
+                },
+            )
+            .await?;
+        }
+        Commands::Gateway(args) => {
+            let target_host = args
+                .host
+                .or_else(|| ctx.host.clone())
+                .context("no active host; pass --host")?;
+            let session_id = match args.session {
+                Some(ref s) => Some(Uuid::parse_str(s).context("invalid --session UUID")?),
+                None => None,
+            };
+            crate::gateway::run_pocket_gateway(
+                &cfg,
+                crate::gateway::GatewayParams {
+                    host_alias: target_host,
+                    bind: args.bind,
+                    token: args.token,
+                    session_id,
+                    ntfy_url: args.ntfy_url,
+                    telegram_bot_token: args.telegram_bot_token,
+                    telegram_chat_id: args.telegram_chat_id,
+                    batch: cli.batch,
+                    ssh_backend,
+                },
+            )
+            .await?;
+        }
         Commands::InternalMcpBridge { host, workspace } => {
             crate::teleport::run_internal_mcp_bridge(
                 &cfg,
@@ -920,6 +1008,14 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 ssh_backend,
             )
             .await?;
+        }
+        Commands::InternalMeshMcpBridge { mounts } => {
+            let parsed: Vec<crate::mesh::MeshMountSpec> = mounts
+                .iter()
+                .map(|m| crate::mesh::MeshMountSpec::parse(m))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            crate::mesh::run_internal_mesh_mcp_bridge(&cfg, &parsed, cli.batch, ssh_backend)
+                .await?;
         }
     }
 

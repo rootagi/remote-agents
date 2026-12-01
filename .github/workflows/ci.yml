@@ -141,3 +141,6 @@ jobs:
 
       - name: Run Phase 2 Checkpoints, ACP IDE Bridge & Headless Exec E2E
         run: ./tests/e2e/run_phase2_e2e.sh
+
+      - name: Run Phase 3 Mesh, Worktree Race Arena & Pocket Gateway E2E
+        run: ./tests/e2e/run_phase3_e2e.sh
