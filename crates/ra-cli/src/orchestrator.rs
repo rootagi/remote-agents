@@ -263,7 +263,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Commands::Start(args) => {
-            run_start_flow(
+            Box::pin(run_start_flow(
                 &mut cfg,
                 &mut ctx,
                 &paths,
@@ -274,7 +274,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 use_tui,
                 cli.inline,
                 ssh_backend,
-            )
+            ))
             .await?;
         }
         Commands::Run(args) => {
@@ -294,7 +294,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 teleport: args.teleport,
                 prompt: args.prompt,
             };
-            run_start_flow(
+            Box::pin(run_start_flow(
                 &mut cfg,
                 &mut ctx,
                 &paths,
@@ -305,7 +305,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 use_tui,
                 cli.inline,
                 ssh_backend,
-            )
+            ))
             .await?;
         }
         Commands::Status { host } => {
@@ -477,7 +477,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 inline_mode: cli.inline,
                 ssh_backend,
             };
-            attach_and_interact(&cfg, client, bridge, opts).await?;
+            Box::pin(attach_and_interact(&cfg, client, bridge, opts)).await?;
         }
         Commands::Session { action } => match action {
             SessionAction::Stop { session_id, host } => {
@@ -855,7 +855,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
             let target_agent = agent
                 .or_else(|| ctx.agent.clone())
                 .unwrap_or_else(|| cfg.defaults.agent.clone());
-            crate::acp_bridge::run_acp_stdio_bridge(
+            Box::pin(crate::acp_bridge::run_acp_stdio_bridge(
                 &cfg,
                 crate::acp_bridge::AcpBridgeParams {
                     host_alias: target_host,
@@ -872,11 +872,11 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                     batch: cli.batch,
                     ssh_backend,
                 },
-            )
+            ))
             .await?;
         }
         Commands::Exec(args) => {
-            crate::exec::run_headless_exec(
+            Box::pin(crate::exec::run_headless_exec(
                 &cfg,
                 crate::exec::ExecRunParams {
                     agent_name: args.agent,
@@ -908,7 +908,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                     batch: cli.batch,
                     ssh_backend,
                 },
-            )
+            ))
             .await?;
         }
         Commands::Mesh(args) => {
@@ -919,7 +919,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 .iter()
                 .map(|m| crate::mesh::MeshMountSpec::parse(m))
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            crate::mesh::run_mesh_session(
+            Box::pin(crate::mesh::run_mesh_session(
                 &cfg,
                 crate::mesh::MeshRunParams {
                     agent,
@@ -938,11 +938,11 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                     ssh_backend,
                     config_path: cli.config.clone(),
                 },
-            )
+            ))
             .await?;
         }
         Commands::Race(args) => {
-            crate::race::run_worktree_race(
+            Box::pin(crate::race::run_worktree_race(
                 &cfg,
                 crate::race::RaceRunParams {
                     host_alias: args.host,
@@ -971,7 +971,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                     batch: cli.batch,
                     ssh_backend,
                 },
-            )
+            ))
             .await?;
         }
         Commands::Gateway(args) => {
@@ -983,7 +983,7 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 Some(ref s) => Some(Uuid::parse_str(s).context("invalid --session UUID")?),
                 None => None,
             };
-            crate::gateway::run_pocket_gateway(
+            Box::pin(crate::gateway::run_pocket_gateway(
                 &cfg,
                 crate::gateway::GatewayParams {
                     host_alias: target_host,
@@ -996,17 +996,17 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                     batch: cli.batch,
                     ssh_backend,
                 },
-            )
+            ))
             .await?;
         }
         Commands::InternalMcpBridge { host, workspace } => {
-            crate::teleport::run_internal_mcp_bridge(
+            Box::pin(crate::teleport::run_internal_mcp_bridge(
                 &cfg,
                 &host,
                 &workspace,
                 cli.batch,
                 ssh_backend,
-            )
+            ))
             .await?;
         }
         Commands::InternalMeshMcpBridge { mounts } => {
@@ -1014,8 +1014,13 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 .iter()
                 .map(|m| crate::mesh::MeshMountSpec::parse(m))
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            crate::mesh::run_internal_mesh_mcp_bridge(&cfg, &parsed, cli.batch, ssh_backend)
-                .await?;
+            Box::pin(crate::mesh::run_internal_mesh_mcp_bridge(
+                &cfg,
+                &parsed,
+                cli.batch,
+                ssh_backend,
+            ))
+            .await?;
         }
     }
 

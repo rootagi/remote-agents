@@ -678,8 +678,8 @@ fn select_winner_index(
 fn print_scoreboard(contestants: &[RaceContestantResult]) {
     println!("\n=== Parallel Worktree Arena Scoreboard ===");
     println!(
-        "  {:<3} {:<14} {:<8} {:<20} {:<9} {}",
-        "#", "Agent", "Verify", "Diff", "Time", "Status"
+        "  {:<3} {:<14} {:<8} {:<20} {:<9} Status",
+        "#", "Agent", "Verify", "Diff", "Time"
     );
     for (idx, c) in contestants.iter().enumerate() {
         let verify_col = match c.verify_passed {

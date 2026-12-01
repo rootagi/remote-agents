@@ -30,7 +30,7 @@ pub async fn run_cli() {
         .with_writer(std::io::stderr)
         .try_init();
 
-    if let Err(err) = orchestrator::execute(cli).await {
+    if let Err(err) = Box::pin(orchestrator::execute(cli)).await {
         if let Some(exec_err) = err.downcast_ref::<exec::ExecExitError>() {
             if !exec_err.already_reported {
                 eprintln!("Error: {exec_err}");
