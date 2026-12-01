@@ -116,7 +116,7 @@ pub enum MeshMountTarget {
 pub struct MeshRouter {
     mounts: BTreeMap<String, MeshMountTarget>,
     primary_alias: String,
-    _bridges: Vec<SshBridgeProcess>,
+    _bridges: std::sync::Mutex<Vec<SshBridgeProcess>>,
 }
 
 impl MeshRouter {
@@ -134,7 +134,7 @@ impl MeshRouter {
         Ok(Self {
             mounts: map,
             primary_alias,
-            _bridges: Vec::new(),
+            _bridges: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -251,7 +251,7 @@ impl MeshRouter {
         Ok(Self {
             mounts,
             primary_alias,
-            _bridges: bridges,
+            _bridges: std::sync::Mutex::new(bridges),
         })
     }
 
@@ -737,7 +737,7 @@ pub async fn run_mesh_session(cfg: &AppConfig, params: MeshRunParams) -> anyhow:
         }
         mcp_servers.push(McpStdioServerSpec {
             name: "ra-mesh".to_string(),
-            command: exe.display().to_string(),
+            command: exe,
             args: mcp_args,
             env: Vec::new(),
         });
@@ -749,6 +749,7 @@ pub async fn run_mesh_session(cfg: &AppConfig, params: MeshRunParams) -> anyhow:
     };
 
     let spec = AcpLaunchSpec {
+        agent_id: params.agent.id.clone(),
         command: params.agent.command.clone(),
         args: params.agent.args.clone(),
         cwd: shadow_path,

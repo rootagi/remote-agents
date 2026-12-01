@@ -266,7 +266,8 @@ async fn ensure_session_attached(
         })
         .await?;
     if let DaemonResponse::SessionAttached { events, .. } = resp {
-        let mut cache = state.cache.lock().await;
+        let mut cache_guard = state.cache.lock().await;
+        let cache = &mut *cache_guard;
         cache.attached.insert(session_id);
         let entry = cache.events.entry(session_id).or_default();
         if entry.is_empty() {
