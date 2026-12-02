@@ -8,7 +8,7 @@ $ShareDir = Join-Path $InstallRoot "share\remote-agents"
 
 $Arch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
     "X64"   { "x86_64" }
-    "Arm64" { "aarch64" }
+    "Arm64" { throw "Prebuilt Windows archives are currently published for x86_64 only. On Windows Arm64, build from source with: cargo build --release --bins" }
     default { throw "Unsupported Windows architecture: $_" }
 }
 

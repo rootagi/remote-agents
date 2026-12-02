@@ -15,7 +15,7 @@
 
 ### Capabilities `ssh + tmux` Cannot Match
 - **Multi-Host Mesh (`remote-agents mesh --mount ...`)**: Drive a single AI agent across **your laptop + multiple SSH servers simultaneously** (`--mount local:. --mount api:staging:/srv/api --mount gpu:gpu-box:~/vllm`) with parallel `@alias:path` file search, grouped multi-host `/diff`, and built-in `ra-mesh` MCP tools.
-- **Time-Travel Workspace Checkpoints (`/undo`, `/rewind`, `/fork`)**: Automatic pre-turn shadow-Git snapshots (`< 40 ms`, never touching your repo's real `.git/index` or history). Revert tracked edits and untracked artifacts in one command (`/undo`), pick any historical turn (`/rewind`), or branch a past turn into a fresh remote Git worktree (`/fork <turn>`).
+- **Time-Travel Workspace Checkpoints (`/undo`, `/rewind`, `/fork`)**: Automatic fast incremental pre-turn shadow-Git snapshots (never touching your repo's real `.git/index` or history). Revert tracked edits and untracked artifacts in one command (`/undo`), pick any historical turn (`/rewind`), or branch a past turn into a fresh remote Git worktree (`/fork <turn>`).
 - **Parallel Worktree Race Arena (`remote-agents race`)**: Pit multiple agents (`--agents claude,codex,opencode`) head-to-head in isolated remote Git worktrees with automatic remote `--verify "<cmd>"` checks, optional `--repair-turns`, a ranked comparison scoreboard, and 1-step winning diff merge + cleanup.
 - **Laptop-to-Server Media & Port Bridge**: Paste screenshots (`Ctrl+V`) from your laptop clipboard straight into a remote agent's vision input (`[Image #1: WxH PNG]`), auto-discover remote listening dev ports (`/ports`, `/open <port>`, `remote-agents forward <port>`) tunneled over `Mux v3` with `AllowTcpForwarding no`, and receive unfocused desktop notifications (`OSC 9` / `OSC 777` / `BEL`).
 - **IDE ACP Bridge (`remote-agents acp`)**: Expose any remote SSH agent as a standard local stdio ACP v1 server for **Zed, JetBrains, and Neovim** (including `session/load` replay and base64 image uploads).
@@ -28,17 +28,17 @@
 
 ### 1. Install
 
-**Linux & macOS (one-line installer with SHA-256 verification):**
+**Linux (`x86_64`) & macOS (`x86_64` / `arm64`) — one-line installer with SHA-256 verification (requires a published GitHub Release):**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rootagi/remote-agents/main/install.sh | sh
 ```
 
-**Windows (PowerShell):**
+**Windows (`x86_64`, PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/rootagi/remote-agents/main/install.ps1 | iex
 ```
 
-**Or build from source (includes static Linux `musl` daemon script):**
+**Build from source (all architectures including Linux `aarch64` & Windows `arm64`):**
 ```bash
 cargo build --release --bins
 # Optional: build portable static musl daemons for x86_64 + aarch64 into target/dist/
@@ -109,7 +109,7 @@ Configure `remote-agents` as an external ACP stdio agent in your editor:
 
 | Guide | What It Covers |
 | :--- | :--- |
-| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Host discovery (`~/.ssh/config` + `ssh -G`), `[hosts.*]`, `[ssh]`, `[defaults]` (`execution_mode`, `auto_forward_ports`, `trusted_identity_hosts`), `[daemon]`, `[agents.*]`, `.remote-agents.toml`, profiles, `doctor`, and static `musl` / gzip daemon upgrades. |
+| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Host discovery (`~/.ssh/config` + `ssh -G`), `[hosts.*]`, `[ssh]`, `[defaults]` (`execution_mode`, `auto_forward_ports`, `tui`, `trusted_identity_hosts`), `[daemon]`, `[agents.*]`, `.remote-agents.toml`, profiles, `doctor`, and static `musl` / gzip daemon upgrades. |
 | [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md) | All 4 execution/auth models: **LocalIdentity (RAM-only `tmpfs` + OAuth refresh sync)**, **Teleport (`--teleport`)**, **Model A (`remote_storage`, `-L 1455` browser OAuth, `--device-auth`, `login_optional`)**, and **Model B (`local-broker` OS keyring + SSRF proxy)**. |
 | [docs/TUI.md](docs/TUI.md) | Fullscreen owned-screen vs `--inline`, mouse wheel/drag auto-copy, `Ctrl+V` clipboard screenshot vision paste, `/undo`, `/rewind`, `/fork`, `/ports`, `/open`, `/model`, `/reasoning`, `/mode`, `/usage`, `@file` search, desktop notifications, and shortcuts. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crate layout, `Mux v3` framing (`Control`, `ClientData`, `DaemonBroker`, `TcpTunnel`, `RemotePty`), `--teleport` & `ra-mesh` MCP bridges, shadow-Git `WorkspaceSnapshotter`, `race` arena, `acp` IDE bridge, and `gateway` architecture. |
@@ -137,7 +137,7 @@ Agents can also be installed remotely (`remote-agents agent install <agent> --ho
 
 ## CLI Command Reference
 
-Global flags available before or after subcommands: `--json`, `--config <PATH>`, `--batch`, `-v`/`--verbose`, `--tui`, `--no-tui`, `--inline`, `--ssh-backend <openssh|auto|russh>`.
+Global flags available before or after subcommands: `--json`, `--config <PATH>`, `--batch`, `-v`/`--verbose`, `--tui`, `--no-tui`, `--inline`, `--ssh-backend <openssh|russh>`.
 
 | Group | Command | Description |
 | :--- | :--- | :--- |

@@ -34,7 +34,7 @@ Save a host alias—and optionally a default remote workspace—into `~/.config/
 # Register a host alias with custom port, key, and default workspace
 remote-agents host add gpu-box alice@10.0.0.42 \
   --port 2222 \
-  --identity-file ~/.ssh/id_ed25519 \
+  --identity ~/.ssh/id_ed25519 \
   --workspace ~/repos/service
 
 # Inspect all discovered and explicitly configured hosts
@@ -81,9 +81,9 @@ trusted_identity_hosts = ["gpu-box"]
 [defaults]
 # Default agent when omitted on CLI and context
 agent = "antigravity"
-# Permission prompt behavior: "ask" | "auto_accept_edits" | "bypass"
+# Permission prompt behavior: "ask" | "accept_edits" | "plan" | "bypass"
 permission_mode = "ask"
-# Driver selection: "auto" | "acp_only" | "native_codex_fallback"
+# ACP protocol preference: "auto" | "v1" | "v2"
 protocol_preference = "auto"
 # Credential strategy: "remote_storage" | "local_broker" | "local_identity"
 auth_mode = "remote_storage"
@@ -91,11 +91,13 @@ auth_mode = "remote_storage"
 execution_mode = "remote"
 # Automatically forward newly discovered remote listening ports over Mux v3
 auto_forward_ports = false
+# Enable fullscreen TUI by default on interactive TTYs (override with --no-tui / --json)
+tui = false
 # Maximum historical events replayed when attaching to an existing session
 attach_replay_limit = 500
 
 [ssh]
-# Transport backend: "openssh" | "auto" | "russh"
+# Transport backend: "openssh" | "russh"
 backend = "openssh"
 # OpenSSH executable name or path
 binary = "ssh"
@@ -186,7 +188,7 @@ env_allowlist = ["MY_AGENT_TOKEN"]
 Inspect resolved binaries, ACP capabilities, and auth status on any host with:
 
 ```bash
-remote-agents agents gpu-box
+remote-agents agents --host gpu-box
 ```
 
 ---
@@ -206,22 +208,22 @@ remote-agents agents gpu-box
    - On mismatch, `ra-ssh` compresses the daemon on the fly with `flate2` gzip, streams it atomically to `remote-agentsd-<version>-<short-sha>` (`0755`), and swaps the `remote-agentsd` symlink.
 3. **Safe restart policy**:
    - If the live PID has a stale SHA-256 and `0` active sessions, `remote-agents` restarts the daemon automatically.
-   - If active sessions exist (`> 0`), it preserves them and prints a reminder to run `remote-agents daemon restart --force <host>` when convenient.
+   - If active sessions exist (`> 0`), it preserves them and prints a reminder to run `remote-agents daemon restart --host <host> --force` when convenient.
 
 ```bash
-remote-agents daemon status gpu-box
-remote-agents daemon restart --force gpu-box
-remote-agents daemon stop gpu-box
+remote-agents daemon status --host gpu-box
+remote-agents daemon restart --host gpu-box --force
+remote-agents daemon stop --host gpu-box
 ```
 
 ---
 
 ## 7. Diagnostics (`doctor`) & Environment Variables
 
-Run `remote-agents doctor [HOST]` to inspect local and remote readiness:
+Run `remote-agents doctor [--host HOST]` to inspect local and remote readiness:
 
 ```bash
-remote-agents doctor gpu-box
+remote-agents doctor --host gpu-box
 ```
 
 `doctor` reports:

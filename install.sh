@@ -28,6 +28,12 @@ case "$ARCH" in
         ;;
 esac
 
+if [ "$os_slug" = "linux" ] && [ "$arch_slug" = "aarch64" ]; then
+    echo "Prebuilt client archives are currently published for linux-x86_64, darwin-x86_64, darwin-aarch64, and windows-x86_64." >&2
+    echo "On Linux aarch64, build from source with: cargo build --release --bins" >&2
+    exit 1
+fi
+
 ARCHIVE="remote-agents-${os_slug}-${arch_slug}.tar.gz"
 if [ "$VERSION" = "latest" ]; then
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
