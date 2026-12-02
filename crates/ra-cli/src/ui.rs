@@ -16,10 +16,10 @@ pub fn render_event(ev: &SequencedEvent, json_mode: bool) {
     match &ev.event {
         NormalizedSessionEvent::SessionCreated {
             agent_id,
-            upstream_session_id,
+            upstream_session_id: _,
             cwd,
         } => {
-            println!("[session] {agent_id} ready ({upstream_session_id}) in {cwd}");
+            println!("[session] {agent_id} ready in {cwd}");
         }
         NormalizedSessionEvent::StateChanged { status, detail } => {
             if let Some(d) = detail {

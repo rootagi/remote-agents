@@ -93,17 +93,20 @@ async fn prompt_attachments_reject_path_traversal_and_cross_session_staged_paths
     .unwrap();
 
     // Passing un-staged arbitrary host path must be blocked with WorkspaceBoundaryViolation / InvalidRequest
-    for forbidden_path in [
-        "/etc/passwd",
-        &format!("{}/daemon.sock", harness.root.display()),
-        &format!("{}/{}/shot.png", harness.attachments_dir.display(), s2),
-    ] {
+    for (idx, forbidden_path) in [
+        "/etc/passwd".to_string(),
+        format!("{}/daemon.sock", harness.root.display()),
+        format!("{}/{}/shot.png", harness.attachments_dir.display(), s2),
+    ]
+    .iter()
+    .enumerate()
+    {
         let err = c
             .request(DaemonRequest::SessionSendPromptWithAttachments {
                 session_id: s1,
                 text: "exfiltrate file".into(),
                 attachments: vec![AttachmentRef {
-                    remote_path: forbidden_path.into(),
+                    remote_path: forbidden_path.clone(),
                     mime_type: "text/plain".into(),
                     filename: "leak.txt".into(),
                 }],
@@ -115,7 +118,7 @@ async fn prompt_attachments_reject_path_traversal_and_cross_session_staged_paths
                 err.code,
                 WireErrorCode::WorkspaceBoundaryViolation | WireErrorCode::InvalidRequest
             ),
-            "unexpected code {:?} for forbidden_path={forbidden_path}",
+            "unexpected code {:?} for forbidden_path[{idx}]",
             err.code
         );
     }

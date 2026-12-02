@@ -417,8 +417,8 @@ fn emit_exec_summary(summary: &ExecSummary, json_mode: bool) {
         }
     } else if summary.exit_code == 0 {
         println!(
-            "\n[exec] completed on `{}` in {} ms (session {})",
-            summary.host, summary.duration_ms, summary.session_id
+            "\n[exec] completed on `{}` in {} ms",
+            summary.host, summary.duration_ms
         );
     }
 }

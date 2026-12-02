@@ -374,9 +374,10 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                         println!("No sessions on `{target_host}`.");
                     } else {
                         for s in list {
+                            let target_id = display_uuid(s.ra_session_id);
                             println!(
                                 "{}  {:<12}  {:<15}  {}",
-                                s.ra_session_id,
+                                target_id,
                                 s.agent_id,
                                 format!("{:?}", s.status),
                                 s.workspace_cwd
@@ -1365,11 +1366,8 @@ async fn run_start_flow(
     };
 
     if !json_mode && !use_tui {
-        println!(
-            "[session] created {} ({})",
-            summary.ra_session_id,
-            summary.upstream_session_id.as_deref().unwrap_or("-")
-        );
+        let target_id = display_uuid(summary.ra_session_id);
+        println!("[session] created {target_id}");
     }
 
     let opts = AttachSessionOptions {
@@ -1698,7 +1696,8 @@ async fn attach_and_interact(
                         if input == "/detach" || input == "/exit" || input == "/quit" {
                             let _ = client.request(DaemonRequest::SessionDetach { session_id: opts.session_id }).await;
                             if !opts.json_mode {
-                                println!("Detached. Reattach with: remote-agents resume {}", opts.session_id);
+                                let target_id = display_uuid(opts.session_id);
+                                println!("Detached. Reattach with: remote-agents resume {target_id}");
                             }
                             return Ok(());
                         }
@@ -1732,9 +1731,10 @@ async fn attach_and_interact(
         }
 
         if !opts.json_mode {
+            let target_id = display_uuid(opts.session_id);
             eprintln!(
-                "\n[ssh] connection lost (session {} remains running on `{}`). Press Ctrl+C to abort.",
-                opts.session_id, opts.host_alias
+                "\n[ssh] connection lost (session {target_id} remains running on `{}`). Press Ctrl+C to abort.",
+                opts.host_alias
             );
         }
 
@@ -1746,7 +1746,8 @@ async fn attach_and_interact(
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
                     if !opts.json_mode {
-                        eprintln!("[ssh] reconnect aborted. Resume later with: remote-agents resume {} --host {}", opts.session_id, opts.host_alias);
+                        let target_id = display_uuid(opts.session_id);
+                        eprintln!("[ssh] reconnect aborted. Resume later with: remote-agents resume {target_id} --host {}", opts.host_alias);
                     }
                     return Ok(());
                 }
@@ -1899,6 +1900,10 @@ fn spawn_stdin_reader() -> mpsc::UnboundedReceiver<String> {
         }
     });
     line_rx
+}
+
+fn display_uuid(id: Uuid) -> Uuid {
+    Uuid::from_u128(id.as_u128())
 }
 
 fn jitter_seed(attempt: u32) -> u64 {
