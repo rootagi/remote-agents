@@ -29,7 +29,7 @@ use crate::mesh::MeshRouter;
 pub enum LocalTransportBacking {
     Teleport {
         client: Arc<DaemonClient>,
-        _bridge: Option<SshBridgeProcess>,
+        _bridge: Option<Box<SshBridgeProcess>>,
         host_alias: String,
         remote_workspace: String,
         active_tunnels: Vec<TcpTunnelHandle>,
@@ -81,7 +81,7 @@ impl LocalAcpTuiTransport {
         let display_workspace = remote_workspace.clone();
         let backing = LocalTransportBacking::Teleport {
             client,
-            _bridge: bridge,
+            _bridge: bridge.map(Box::new),
             host_alias,
             remote_workspace,
             active_tunnels: Vec::new(),
