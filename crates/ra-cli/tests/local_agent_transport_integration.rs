@@ -247,16 +247,12 @@ while True:
 "#;
 
 fn python_cmd() -> Option<&'static str> {
-    for candidate in ["python3", "python"] {
-        if Command::new(candidate)
+    ["python3", "python"].into_iter().find(|&candidate| {
+        Command::new(candidate)
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success())
-        {
-            return Some(candidate);
-        }
-    }
-    None
+    })
 }
 
 async fn drain_until_idle(transport: &mut LocalAcpTuiTransport) -> Vec<NormalizedSessionEvent> {
