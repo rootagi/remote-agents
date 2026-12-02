@@ -31,6 +31,8 @@ pub struct RaceRunParams {
     pub auto_apply_winner: bool,
     pub keep_worktrees: bool,
     pub json_mode: bool,
+    pub use_tui: bool,
+    pub inline_mode: bool,
     pub batch: bool,
     pub ssh_backend: SshBackendKind,
 }
@@ -49,6 +51,8 @@ pub struct RaceContestantResult {
     pub changed_files: u32,
     pub added: u32,
     pub removed: u32,
+    #[serde(skip)]
+    pub diff_summary: Option<RemoteGitDiffSummary>,
     pub unified_diff: String,
     pub duration_ms: u64,
     pub error: Option<String>,
@@ -187,12 +191,20 @@ pub async fn run_worktree_race(cfg: &AppConfig, params: RaceRunParams) -> anyhow
     event_pump.abort();
     rank_contestants(&mut contestants);
 
-    if !params.json_mode {
+    let will_open_tui = params.use_tui
+        && !params.json_mode
+        && !params.batch
+        && params.pick.is_none()
+        && !params.auto_apply_winner
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+
+    if !params.json_mode && !will_open_tui {
         print_scoreboard(&contestants);
     }
 
     // Decide whether to apply a winning diff into the main remote workspace.
-    let chosen_idx = select_winner_index(&contestants, &params)?;
+    let chosen_idx = select_winner_index(&canonical_ws, &contestants, &params).await?;
     let mut applied_winner: Option<String> = None;
     if let Some(idx) = chosen_idx
         && let Some(winner) = contestants.get(idx)
@@ -291,6 +303,7 @@ async fn run_single_contestant(
         changed_files: 0,
         added: 0,
         removed: 0,
+        diff_summary: None,
         unified_diff: String::new(),
         duration_ms: 0,
         error: None,
@@ -587,7 +600,7 @@ fn populate_diff_fields(res: &mut RaceContestantResult, diff: RemoteGitDiffSumma
     res.added = diff.added;
     res.removed = diff.removed;
     let mut joined = String::new();
-    for f in diff.files {
+    for f in &diff.files {
         if !f.unified_diff.is_empty() {
             joined.push_str(&f.unified_diff);
             if !joined.ends_with('\n') {
@@ -596,6 +609,7 @@ fn populate_diff_fields(res: &mut RaceContestantResult, diff: RemoteGitDiffSumma
         }
     }
     res.unified_diff = joined;
+    res.diff_summary = Some(diff);
 }
 
 /// Sort contestants: verify PASS -> verify N/A (no error) -> verify FAIL -> error; tie-break by speed.
@@ -611,7 +625,8 @@ pub fn rank_contestants(results: &mut [RaceContestantResult]) {
     });
 }
 
-fn select_winner_index(
+async fn select_winner_index(
+    canonical_ws: &str,
     contestants: &[RaceContestantResult],
     params: &RaceRunParams,
 ) -> anyhow::Result<Option<usize>> {
@@ -637,6 +652,33 @@ fn select_winner_index(
 
     if params.json_mode || params.batch || !std::io::stdin().is_terminal() {
         return Ok(None);
+    }
+
+    if params.use_tui && std::io::stdout().is_terminal() {
+        let summary = ra_tui::race_view::RaceArenaSummary {
+            host: params.host_alias.clone(),
+            workspace: canonical_ws.to_string(),
+            prompt: params.prompt.clone(),
+            verify_command: params.verify.clone(),
+        };
+        let views: Vec<ra_tui::race_view::RaceContestantView> = contestants
+            .iter()
+            .map(|c| ra_tui::race_view::RaceContestantView {
+                agent_id: c.agent_id.clone(),
+                branch: c.branch.clone(),
+                verify_passed: c.verify_passed,
+                verify_exit_code: c.verify_exit_code,
+                verify_output: c.verify_output.clone(),
+                changed_files: c.changed_files,
+                added: c.added,
+                removed: c.removed,
+                diff_summary: c.diff_summary.clone(),
+                unified_diff: c.unified_diff.clone(),
+                duration_ms: c.duration_ms,
+                error: c.error.clone(),
+            })
+            .collect();
+        return ra_tui::race_view::run_race_picker_tui(summary, views, params.inline_mode).await;
     }
 
     loop {
@@ -724,6 +766,7 @@ mod tests {
             changed_files: 1,
             added: 5,
             removed: 1,
+            diff_summary: None,
             unified_diff: String::new(),
             duration_ms: ms,
             error: err.map(str::to_string),

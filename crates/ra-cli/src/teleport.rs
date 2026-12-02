@@ -264,8 +264,11 @@ pub struct TeleportRunParams {
     pub worktree: Option<String>,
     pub branch: Option<String>,
     pub one_shot_prompt: Option<String>,
+    pub attach_files: Vec<PathBuf>,
     pub batch: bool,
     pub json_mode: bool,
+    pub use_tui: bool,
+    pub inline_mode: bool,
     pub ssh_backend: SshBackendKind,
     pub config_path: Option<PathBuf>,
 }
@@ -277,7 +280,7 @@ pub async fn run_teleport_session(
     cfg: &AppConfig,
     params: TeleportRunParams,
 ) -> anyhow::Result<()> {
-    let (client, _bridge) =
+    let (client, bridge) =
         connect_host_daemon(cfg, &params.host_alias, params.batch, params.ssh_backend).await?;
     let client = Arc::new(client);
 
@@ -293,7 +296,7 @@ pub async fn run_teleport_session(
         anyhow::bail!("workspace `{}` does not exist on host", ws.canonical_path);
     }
 
-    let effective_cwd = if let Some(wt_name) = params.worktree.clone() {
+    let (effective_cwd, active_branch) = if let Some(wt_name) = params.worktree.clone() {
         let DaemonResponse::WorktreeReady {
             worktree_path,
             branch,
@@ -311,12 +314,12 @@ pub async fn run_teleport_session(
         else {
             anyhow::bail!("unexpected WorktreeReady response");
         };
-        if !params.json_mode {
+        if !params.json_mode && !params.use_tui {
             println!("[teleport/worktree] ready: {worktree_path} (branch: {branch})");
         }
-        worktree_path
+        (worktree_path, Some(branch))
     } else {
-        ws.canonical_path.clone()
+        (ws.canonical_path.clone(), ws.git_branch.clone())
     };
 
     // Create an isolated empty shadow workspace locally so agents that require `cwd` to exist
@@ -381,7 +384,7 @@ pub async fn run_teleport_session(
         mcp_servers,
     };
 
-    if !params.json_mode {
+    if !params.json_mode && !params.use_tui {
         println!(
             "[teleport] local agent `{}` -> remote host `{}` ({}) [zero remote install, zero remote login]",
             params.agent.id, params.host_alias, effective_cwd
@@ -400,6 +403,57 @@ pub async fn run_teleport_session(
     let handle = Arc::new(handle);
     let teleport_sid = Uuid::now_v7();
 
+    if params.use_tui && !params.json_mode {
+        let mut telemetry = ra_tui::remote_header::RemoteTelemetry::new(
+            teleport_sid,
+            params.agent.id.clone(),
+            params.host_alias.clone(),
+            effective_cwd.clone(),
+        );
+        telemetry.git_branch = active_branch;
+        telemetry.git_dirty = ws.git_dirty;
+        telemetry.worktree_name = params.worktree;
+        telemetry.execution_badge = Some("Teleport".to_string());
+        telemetry.execution_detail =
+            Some("Teleport (local agent -> remote host, zero remote install/login)".to_string());
+
+        let (transport, initial_events) =
+            crate::tui::local_agent_transport::LocalAcpTuiTransport::new_teleport(
+                cfg.clone(),
+                teleport_sid,
+                params.agent.id.clone(),
+                Arc::clone(&handle),
+                ev_rx,
+                shadow_dir,
+                client,
+                Some(bridge),
+                params.host_alias,
+                effective_cwd,
+            )?;
+
+        let config = ra_tui::bridge::RemoteTuiConfig {
+            telemetry,
+            initial_events,
+            initial_prompt: params.one_shot_prompt,
+            initial_attachments: params
+                .attach_files
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            animations_enabled: true,
+            inline_mode: params.inline_mode,
+            auto_forward_ports: cfg.defaults.auto_forward_ports,
+        };
+
+        let tui_result = ra_tui::bridge::run_remote_tui(config, transport).await;
+        handle.cancel();
+        if let Ok(owned) = Arc::try_unwrap(handle) {
+            owned.close().await;
+        }
+        return tui_result;
+    }
+
+    let _bridge = bridge;
     let handle_ev = Arc::downgrade(&handle);
     let json_mode = params.json_mode;
     let ev_task = tokio::spawn(async move {

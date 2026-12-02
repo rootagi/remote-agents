@@ -112,6 +112,7 @@ pub enum BridgeIntent {
         takeover: bool,
     },
     RequestHostsList,
+    RequestMountsList,
     RequestListPorts,
     OpenPortTunnel {
         remote_port: u16,
@@ -345,6 +346,14 @@ impl RemoteSessionWidget {
         ));
     }
 
+    pub fn open_mounts_overlay(&mut self, lines: Vec<Line<'static>>) {
+        self.overlay = Some(Overlay::new_static_with_lines(
+            lines,
+            "Active Workspace Mounts".to_string(),
+            self.keymap.pager.clone(),
+        ));
+    }
+
     pub fn open_sessions_modal(&mut self, sessions: Vec<SessionSummary>) {
         self.sessions_modal = Some(SessionsOverlayState::new(
             self.telemetry.host_alias.clone(),
@@ -421,6 +430,7 @@ impl RemoteSessionWidget {
                     &self.telemetry.host_alias,
                     &cwd,
                     &upstream_session_id,
+                    self.telemetry.execution_detail.as_deref(),
                 ));
             }
             NormalizedSessionEvent::StateChanged { status, detail } => {
@@ -1127,6 +1137,7 @@ impl RemoteSessionWidget {
         match command {
             SlashCommand::Sessions => intents.push(BridgeIntent::RequestListSessions),
             SlashCommand::Hosts => intents.push(BridgeIntent::RequestHostsList),
+            SlashCommand::Mounts => intents.push(BridgeIntent::RequestMountsList),
             SlashCommand::Diff => intents.push(BridgeIntent::RequestRemoteGitDiff),
             SlashCommand::Plan => {
                 if self.latest_plan.is_empty() {

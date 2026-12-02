@@ -105,6 +105,7 @@ pub(crate) mod history_cell;
 mod image_decode;
 pub(crate) mod keymap;
 pub(crate) mod pager_overlay;
+pub mod race_view;
 pub mod readonly_banner;
 pub mod remote_header;
 pub mod secret_modal;

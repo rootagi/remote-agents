@@ -73,6 +73,18 @@ pub trait RemoteTuiTransport: Send {
     /// Render configured SSH hosts summary lines for `/hosts`.
     fn format_hosts_lines(&mut self) -> Vec<Line<'static>>;
 
+    /// Whether this transport supports SSH reconnect recovery via `reconnect()`.
+    /// Local in-process agent transports (`--teleport`, `mesh`) return `false`.
+    fn supports_reconnect(&self) -> bool {
+        true
+    }
+
+    /// Render active workspace mount lines for `/mounts`.
+    /// When empty, `app_loop` falls back to rendering the active single workspace.
+    fn format_mounts_lines(&mut self) -> Vec<Line<'static>> {
+        Vec::new()
+    }
+
     /// Open a Mux v3 TCP port tunnel `127.0.0.1:<local_port>` -> remote `127.0.0.1:<remote_port>`,
     /// returning the bound local port.
     fn open_port_tunnel(
@@ -192,6 +204,7 @@ async fn run_loop<T: RemoteTuiTransport>(
 
     let mut was_alt_screen = tui.is_owned_screen();
     let mut reconnect_attempt: u32 = 0;
+    let mut event_stream_closed = false;
     let mut clip_state = ClipboardLoopState::new();
     let mut terminal_focused = true;
     let mut notifier = detect_backend(NotificationMethod::Auto);
@@ -238,7 +251,7 @@ async fn run_loop<T: RemoteTuiTransport>(
                 draw_frame(tui, widget, &mut was_alt_screen)?;
             }
 
-            ev_res = transport.next_event() => {
+            ev_res = transport.next_event(), if !event_stream_closed => {
                 match ev_res {
                     Ok(Some(seq_ev)) => {
                         reconnect_attempt = 0;
@@ -302,6 +315,16 @@ async fn run_loop<T: RemoteTuiTransport>(
                         draw_frame(tui, widget, &mut was_alt_screen)?;
                     }
                     Ok(None) | Err(_) => {
+                        if !transport.supports_reconnect() {
+                            event_stream_closed = true;
+                            widget.telemetry.session_status = ra_proto::SessionStatus::Closed;
+                            widget.composer.set_task_running(false);
+                            widget.push_info_notice(
+                                "Local agent session ended — press Ctrl+D or /quit to exit.",
+                            );
+                            draw_frame(tui, widget, &mut was_alt_screen)?;
+                            continue;
+                        }
                         reconnect_attempt = reconnect_attempt.saturating_add(1);
                         let delay_secs = (1u64 << reconnect_attempt.min(4)).min(15) as f64;
                         widget.set_reconnecting(
@@ -620,6 +643,33 @@ async fn execute_intent<T: RemoteTuiTransport>(
         BridgeIntent::RequestHostsList => {
             let lines = transport.format_hosts_lines();
             widget.open_hosts_overlay(lines);
+        }
+        BridgeIntent::RequestMountsList => {
+            let mut lines = transport.format_mounts_lines();
+            if lines.is_empty() {
+                lines = vec![
+                    Line::from(ratatui::text::Span::styled(
+                        " Active Workspace Mounts (1) ",
+                        ratatui::style::Style::default()
+                            .fg(ratatui::style::Color::Cyan)
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    )),
+                    Line::from(""),
+                    Line::from(vec![
+                        ratatui::text::Span::styled(
+                            "  ● workspace         ",
+                            ratatui::style::Style::default()
+                                .fg(ratatui::style::Color::Green)
+                                .add_modifier(ratatui::style::Modifier::BOLD),
+                        ),
+                        ratatui::text::Span::raw(format!(
+                            "{}:{}",
+                            widget.telemetry.host_alias, widget.telemetry.workspace
+                        )),
+                    ]),
+                ];
+            }
+            widget.open_mounts_overlay(lines);
         }
         BridgeIntent::RequestListPorts => {
             match transport

@@ -207,6 +207,7 @@ pub(crate) fn build_session_welcome_cell(
     host_alias: &str,
     workspace: &str,
     upstream_session_id: &str,
+    execution_mode_label: Option<&str>,
 ) -> Box<dyn HistoryCell> {
     let border = secondary_text_style();
     let label_style = secondary_text_style();
@@ -216,7 +217,7 @@ pub(crate) fn build_session_welcome_cell(
         Some(m) if !m.is_empty() => format!("{agent_id} · {m}"),
         _ => agent_id.to_string(),
     };
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
             Span::styled("╭─ ", border),
             Span::styled(
@@ -232,6 +233,22 @@ pub(crate) fn build_session_welcome_cell(
             Span::styled("agent:     ", label_style),
             Span::styled(agent_model, value_style.add_modifier(Modifier::BOLD)),
         ]),
+    ];
+    if let Some(mode_label) = execution_mode_label
+        && !mode_label.is_empty()
+    {
+        lines.push(Line::from(vec![
+            Span::styled("│ ", border),
+            Span::styled("mode:      ", label_style),
+            Span::styled(
+                mode_label.to_string(),
+                Style::default()
+                    .fg(accent_color())
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+    lines.extend([
         Line::from(vec![
             Span::styled("│ ", border),
             Span::styled("host:      ", label_style),
@@ -249,7 +266,7 @@ pub(crate) fn build_session_welcome_cell(
                 secondary_text_style(),
             ),
         ]),
-    ];
+    ]);
     Box::new(PlainHistoryCell::new(lines))
 }
 

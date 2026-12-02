@@ -634,3 +634,55 @@ fn interactive_model_reasoning_mode_pickers_and_usage_card() {
         "got:\n{usage_screen}"
     );
 }
+
+#[test]
+fn teleport_and_mesh_welcome_card_badge_and_mounts_overlay() {
+    let mut telemetry = RemoteTelemetry::new(
+        Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap(),
+        "codex".into(),
+        "ui@local,api@gpu-box".into(),
+        "/srv/api".into(),
+    );
+    telemetry.execution_badge = Some("Mesh · 2 mounts".into());
+    telemetry.execution_detail = Some("Mesh (ui@local:., api@gpu-box:/srv/api)".into());
+
+    let mut widget = RemoteSessionWidget::new(telemetry, ra_tui::test_frame_requester(), false);
+    let _ = widget.apply_session_event(
+        1,
+        NormalizedSessionEvent::SessionCreated {
+            agent_id: "codex".into(),
+            upstream_session_id: "mesh-sess-123456".into(),
+            cwd: "/srv/api".into(),
+        },
+    );
+
+    let screen = render_to_string(&mut widget, 110, 20);
+    assert!(
+        screen.contains("mode:      Mesh (ui@local:., api@gpu-box:/srv/api)"),
+        "expected mode line in welcome card, got:\n{screen}"
+    );
+    assert!(
+        screen.contains("[Mesh · 2 mounts]"),
+        "expected Mesh badge in statusline, got:\n{screen}"
+    );
+
+    // `/mounts` emits RequestMountsList and opens the mounts overlay
+    widget.composer.set_text("/mounts");
+    let intents = widget.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(intents, vec![BridgeIntent::RequestMountsList]);
+
+    widget.open_mounts_overlay(vec![
+        ratatui::text::Line::from("  ● api   gpu-box:/srv/api (primary)"),
+        ratatui::text::Line::from("  ○ ui    local:/home/dev/ui"),
+    ]);
+    assert!(widget.is_alt_screen_overlay_open());
+    let overlay_screen = render_to_string(&mut widget, 100, 18);
+    assert!(
+        overlay_screen.contains("Active Workspace Mounts"),
+        "got:\n{overlay_screen}"
+    );
+    assert!(
+        overlay_screen.contains("gpu-box:/srv/api"),
+        "got:\n{overlay_screen}"
+    );
+}

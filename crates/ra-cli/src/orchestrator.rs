@@ -32,7 +32,10 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
     let paths = AppPaths::resolve(cli.config.as_deref());
     let mut cfg = AppConfig::load(&paths.config_file)?;
     let mut ctx = LocalContext::load(&paths)?;
-    let use_tui = cli.tui && !cli.no_tui && !cli.json;
+    let use_tui = (cli.tui
+        || (cfg.defaults.tui && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()))
+        && !cli.no_tui
+        && !cli.json;
     let ssh_backend = cli
         .ssh_backend
         .map(SshBackendKind::from)
@@ -935,6 +938,8 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                     one_shot_prompt: args.prompt,
                     batch: cli.batch,
                     json_mode: cli.json,
+                    use_tui,
+                    inline_mode: cli.inline,
                     ssh_backend,
                     config_path: cli.config.clone(),
                 },
@@ -968,6 +973,8 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                     auto_apply_winner: args.auto_apply_winner,
                     keep_worktrees: args.keep_worktrees,
                     json_mode: cli.json,
+                    use_tui,
+                    inline_mode: cli.inline,
                     batch: cli.batch,
                     ssh_backend,
                 },
@@ -1086,8 +1093,11 @@ async fn run_start_flow(
                 worktree: args.worktree,
                 branch: args.branch,
                 one_shot_prompt: args.prompt,
+                attach_files: args.attach_files,
                 batch,
                 json_mode,
+                use_tui,
+                inline_mode,
                 ssh_backend,
                 config_path,
             },

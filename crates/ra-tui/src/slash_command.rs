@@ -14,6 +14,7 @@ use strum_macros::IntoStaticStr;
 pub enum SlashCommand {
     Sessions,
     Hosts,
+    Mounts,
     Diff,
     Plan,
     Model,
@@ -47,6 +48,7 @@ impl SlashCommand {
         match self {
             Self::Sessions => "switch or inspect sessions across remote hosts (Ctrl+S)",
             Self::Hosts => "list configured SSH hosts and connection status",
+            Self::Mounts => "list mounted local and remote workspaces in this session",
             Self::Diff => "inspect remote git status and unified diff over SSH (Ctrl+G)",
             Self::Plan => "show the current agent execution plan and steps",
             Self::Model => "switch the active agent model or reasoning effort",
@@ -107,6 +109,7 @@ impl SlashCommand {
             self,
             Self::Sessions
                 | Self::Hosts
+                | Self::Mounts
                 | Self::Diff
                 | Self::Plan
                 | Self::Takeover
@@ -134,6 +137,7 @@ impl SlashCommand {
             self,
             Self::Sessions
                 | Self::Hosts
+                | Self::Mounts
                 | Self::Diff
                 | Self::Plan
                 | Self::Takeover
@@ -205,6 +209,12 @@ mod tests {
     fn readonly_allows_takeover_and_blocks_attach() {
         assert!(SlashCommand::Takeover.allowed_in_readonly());
         assert!(SlashCommand::Diff.allowed_in_readonly());
+        assert!(SlashCommand::Mounts.allowed_in_readonly());
+        assert!(SlashCommand::Mounts.available_during_task());
+        assert_eq!(
+            parse_builtin_slash_command("/mounts"),
+            Some((SlashCommand::Mounts, ""))
+        );
         assert!(!SlashCommand::Attach.allowed_in_readonly());
         assert!(!SlashCommand::Model.allowed_in_readonly());
     }

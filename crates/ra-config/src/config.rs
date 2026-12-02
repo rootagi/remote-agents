@@ -73,6 +73,7 @@ pub struct DefaultsConfig {
     pub attach_replay_limit: u64,
     pub execution_mode: ExecutionMode,
     pub auto_forward_ports: bool,
+    pub tui: bool,
 }
 
 impl Default for DefaultsConfig {
@@ -85,6 +86,7 @@ impl Default for DefaultsConfig {
             attach_replay_limit: 500,
             execution_mode: ExecutionMode::Remote,
             auto_forward_ports: false,
+            tui: false,
         }
     }
 }
@@ -396,5 +398,20 @@ mod tests {
         assert_eq!(resolved.ssh_destination, "alice@10.0.0.5");
         assert_eq!(resolved.ssh_port, Some(2222));
         assert_eq!(resolved.workspace, "~/proj");
+    }
+
+    #[test]
+    fn defaults_tui_is_false_by_default_and_parses_from_toml() {
+        let def = AppConfig::default();
+        assert!(!def.defaults.tui);
+
+        let parsed: AppConfig = toml::from_str(
+            r#"
+            [defaults]
+            tui = true
+            "#,
+        )
+        .expect("parse config with defaults.tui");
+        assert!(parsed.defaults.tui);
     }
 }

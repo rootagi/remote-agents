@@ -6,11 +6,18 @@
 
 ## 1. Display Modes: Fullscreen (Default) vs. Inline
 
+`remote-agents --tui` renders the **exact same fullscreen owned-screen `ra-tui` engine** across every interactive command: `run`, `start`, `attach`, `resume`, `run --teleport`, `start --teleport`, `mesh`, and `race` (Race Arena scoreboard + syntax-highlighted diff previewer).
+
 - **Fullscreen Owned-Screen (default with `--tui`)**: Enters the terminal alternate screen from row `0`, enables mouse capture, and anchors a scrollable `TranscriptView` above a fixed composer and statusline:
 
 ```bash
 remote-agents --tui run codex gpu-box ~/repos/app
+remote-agents --tui run --teleport codex gpu-box ~/repos/app
+remote-agents --tui mesh codex --mount ui:local:. --mount api:gpu-box:/srv/api
+remote-agents --tui race gpu-box ~/repos/app --agents claude,codex --prompt "..."
 ```
+
+- **Default TUI Opt-In**: Set `tui = true` under `[defaults]` in `config.toml` to enable fullscreen TUI automatically for interactive TTY sessions (override per invocation with `--no-tui` or `--json`).
 
 - **Inline Scrollback Mode (`--inline`)**: Runs directly inside your terminal's normal scrollback buffer without alternate screen switching or mouse capture:
 

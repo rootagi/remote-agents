@@ -1,5 +1,6 @@
 pub mod app;
 pub mod input;
+pub mod local_agent_transport;
 pub mod remote_transport;
 pub mod render;
 

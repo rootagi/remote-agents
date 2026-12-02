@@ -43,6 +43,8 @@ pub struct RemoteTelemetry {
     pub listening_ports: Vec<RemotePortInfo>,
     pub forwarded_ports: Vec<(u16, u16)>,
     pub status_banner: Option<String>,
+    pub execution_badge: Option<String>,
+    pub execution_detail: Option<String>,
 }
 
 impl RemoteTelemetry {
@@ -83,6 +85,8 @@ impl RemoteTelemetry {
             listening_ports: Vec::new(),
             forwarded_ports: Vec::new(),
             status_banner: None,
+            execution_badge: None,
+            execution_detail: None,
         }
     }
 
@@ -127,6 +131,17 @@ impl RemoteTelemetry {
         }
 
         spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+
+        if let Some(badge) = &self.execution_badge
+            && !badge.is_empty()
+        {
+            spans.push(Span::styled(
+                format!("[{badge}] "),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
 
         let role_span = match self.role {
             AttachmentRole::Controller => Span::styled(
@@ -230,20 +245,33 @@ impl RemoteTelemetry {
             ),
         };
 
-        let auth_span = match self.auth_mode {
-            AuthMode::RemoteStorage => Span::styled(" Model A ", Style::default().fg(Color::Cyan)),
-            AuthMode::LocalBroker => Span::styled(
-                " Model B Broker [Active] ",
+        let auth_span = if let Some(badge) = &self.execution_badge
+            && !badge.is_empty()
+        {
+            Span::styled(
+                format!(" {badge} "),
                 Style::default()
-                    .fg(Color::Magenta)
+                    .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
-            ),
-            AuthMode::LocalIdentity => Span::styled(
-                " Local Identity [RAM] ",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            )
+        } else {
+            match self.auth_mode {
+                AuthMode::RemoteStorage => {
+                    Span::styled(" Model A ", Style::default().fg(Color::Cyan))
+                }
+                AuthMode::LocalBroker => Span::styled(
+                    " Model B Broker [Active] ",
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                AuthMode::LocalIdentity => Span::styled(
+                    " Local Identity [RAM] ",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            }
         };
 
         let link_span = if self.ssh_connected {
@@ -361,4 +389,52 @@ pub fn render_header(area: Rect, buf: &mut Buffer, telemetry: &RemoteTelemetry) 
         return;
     }
     Paragraph::new(telemetry.header_lines()).render(area, buf);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_execution_badge_in_statusline_and_replaces_model_a_in_header() {
+        let mut telemetry = RemoteTelemetry::new(
+            uuid::Uuid::new_v4(),
+            "codex".into(),
+            "gpu-box".into(),
+            "/srv/app".into(),
+        );
+        telemetry.execution_badge = Some("Teleport".into());
+        telemetry.git_branch = Some("main".into());
+
+        let status = telemetry.statusline_line(120).to_string();
+        assert!(status.contains("[Teleport]"), "got: {status}");
+        assert!(status.contains("[Controller]"), "got: {status}");
+        assert!(status.contains("@ gpu-box"), "got: {status}");
+
+        let header = telemetry
+            .header_lines()
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(header.contains("Teleport"), "got: {header}");
+        assert!(
+            !header.contains("Model A"),
+            "execution_badge should replace Model A in inline header, got: {header}"
+        );
+    }
+
+    #[test]
+    fn renders_mesh_badge_in_statusline() {
+        let mut telemetry = RemoteTelemetry::new(
+            uuid::Uuid::new_v4(),
+            "codex".into(),
+            "ui@local,api@gpu-box".into(),
+            "/srv/api".into(),
+        );
+        telemetry.execution_badge = Some("Mesh · 2 mounts".into());
+
+        let status = telemetry.statusline_line(120).to_string();
+        assert!(status.contains("[Mesh · 2 mounts]"), "got: {status}");
+    }
 }

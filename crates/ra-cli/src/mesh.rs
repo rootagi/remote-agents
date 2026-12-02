@@ -261,6 +261,81 @@ impl MeshRouter {
     }
 
     #[must_use]
+    pub fn mount_count(&self) -> usize {
+        self.mounts.len()
+    }
+
+    #[must_use]
+    pub fn has_mount(&self, alias: &str) -> bool {
+        self.mounts.contains_key(alias)
+    }
+
+    #[must_use]
+    pub fn primary_workspace(&self) -> String {
+        match self.mounts.get(&self.primary_alias) {
+            Some(MeshMountTarget::Local { root }) => root.display().to_string(),
+            Some(MeshMountTarget::Remote { workspace, .. }) => workspace.clone(),
+            None => ".".to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn mount_summary_label(&self) -> String {
+        self.mounts
+            .iter()
+            .map(|(alias, target)| match target {
+                MeshMountTarget::Local { .. } => format!("{alias}@local"),
+                MeshMountTarget::Remote { host_alias, .. } => format!("{alias}@{host_alias}"),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[must_use]
+    pub fn mount_entries(&self) -> Vec<(String, String, String, bool)> {
+        self.mounts
+            .iter()
+            .map(|(alias, target)| {
+                let is_primary = alias == &self.primary_alias;
+                match target {
+                    MeshMountTarget::Local { root } => (
+                        alias.clone(),
+                        "local".to_string(),
+                        root.display().to_string(),
+                        is_primary,
+                    ),
+                    MeshMountTarget::Remote {
+                        host_alias,
+                        workspace,
+                        ..
+                    } => (
+                        alias.clone(),
+                        host_alias.clone(),
+                        workspace.clone(),
+                        is_primary,
+                    ),
+                }
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn primary_remote_client(&self) -> Option<(String, Arc<DaemonClient>)> {
+        if let Some(MeshMountTarget::Remote {
+            host_alias, client, ..
+        }) = self.mounts.get(&self.primary_alias)
+        {
+            return Some((host_alias.clone(), Arc::clone(client)));
+        }
+        self.mounts.values().find_map(|target| match target {
+            MeshMountTarget::Remote {
+                host_alias, client, ..
+            } => Some((host_alias.clone(), Arc::clone(client))),
+            MeshMountTarget::Local { .. } => None,
+        })
+    }
+
+    #[must_use]
     pub fn list_mounts(&self) -> Vec<Value> {
         self.mounts
             .iter()
@@ -550,7 +625,11 @@ impl MeshRouter {
             };
             futs.push(async move {
                 let diff_res = self
-                    .exec_command(&alias_name, "git status --short && git diff", Vec::new())
+                    .exec_command(
+                        &alias_name,
+                        "git status --short && git diff --no-color",
+                        Vec::new(),
+                    )
                     .await;
                 let body = match diff_res {
                     Ok((_, out)) if !out.trim().is_empty() => out,
@@ -698,6 +777,8 @@ pub struct MeshRunParams {
     pub one_shot_prompt: Option<String>,
     pub batch: bool,
     pub json_mode: bool,
+    pub use_tui: bool,
+    pub inline_mode: bool,
     pub ssh_backend: SshBackendKind,
     pub config_path: Option<PathBuf>,
 }
@@ -764,15 +845,16 @@ pub async fn run_mesh_session(cfg: &AppConfig, params: MeshRunParams) -> anyhow:
         mcp_servers,
     };
 
-    if !params.json_mode {
-        let mount_labels: Vec<String> = params
-            .mounts
-            .iter()
-            .map(|m| match &m.host {
-                None => format!("{}@local:{}", m.alias, m.path),
-                Some(h) => format!("{}@{h}:{}", m.alias, m.path),
-            })
-            .collect();
+    let mount_labels: Vec<String> = params
+        .mounts
+        .iter()
+        .map(|m| match &m.host {
+            None => format!("{}@local:{}", m.alias, m.path),
+            Some(h) => format!("{}@{h}:{}", m.alias, m.path),
+        })
+        .collect();
+
+    if !params.json_mode && !params.use_tui {
         println!(
             "[mesh] agent `{}` connected to {} mounts: {}",
             params.agent.id,
@@ -793,6 +875,48 @@ pub async fn run_mesh_session(cfg: &AppConfig, params: MeshRunParams) -> anyhow:
             })?,
     );
     let mesh_sid = Uuid::now_v7();
+
+    if params.use_tui && !params.json_mode {
+        let mount_count = router.mount_count();
+        let mount_word = if mount_count == 1 { "mount" } else { "mounts" };
+        let mut telemetry = ra_tui::remote_header::RemoteTelemetry::new(
+            mesh_sid,
+            params.agent.id.clone(),
+            router.mount_summary_label(),
+            router.primary_workspace(),
+        );
+        telemetry.execution_badge = Some(format!("Mesh · {mount_count} {mount_word}"));
+        telemetry.execution_detail = Some(format!("Mesh ({})", mount_labels.join(", ")));
+
+        let (transport, initial_events) =
+            crate::tui::local_agent_transport::LocalAcpTuiTransport::new_mesh(
+                cfg.clone(),
+                mesh_sid,
+                params.agent.id.clone(),
+                Arc::clone(&handle),
+                ev_rx,
+                shadow_dir,
+                router,
+            )?;
+
+        let config = ra_tui::bridge::RemoteTuiConfig {
+            telemetry,
+            initial_events,
+            initial_prompt: params.one_shot_prompt,
+            initial_attachments: Vec::new(),
+            animations_enabled: true,
+            inline_mode: params.inline_mode,
+            auto_forward_ports: cfg.defaults.auto_forward_ports,
+        };
+
+        let tui_result = ra_tui::bridge::run_remote_tui(config, transport).await;
+        handle.cancel();
+        if let Ok(owned) = Arc::try_unwrap(handle) {
+            owned.close().await;
+        }
+        return tui_result;
+    }
+
     let handle_ev = Arc::downgrade(&handle);
     let json_mode = params.json_mode;
     let ev_task = tokio::spawn(async move {
