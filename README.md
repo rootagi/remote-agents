@@ -28,7 +28,7 @@
 
 ### 1. Install
 
-**Linux (`x86_64`) & macOS (`x86_64` / `arm64`) — one-line installer with SHA-256 verification (requires a published GitHub Release):**
+**Linux (`x86_64`) & macOS (`x86_64` / `arm64`) — one-line installer with SHA-256 verificatio**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rootagi/remote-agents/main/install.sh | sh
 ```
@@ -62,7 +62,7 @@ remote-agents --tui run codex gpu-box ~/repos/app
 remote-agents run claude gpu-box ~/repos/app --teleport
 ```
 
-### 3. Try the 2.0 Workflows
+### 3. Try the  Workflows
 
 ```bash
 # Multi-Host Mesh across laptop + staging API + GPU worker
