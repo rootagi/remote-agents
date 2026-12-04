@@ -10,7 +10,7 @@ The Cargo workspace contains **7 crates**:
 
 | Crate | Role |
 | :--- | :--- |
-| `ra-proto` | `Mux v3` binary frame codec (`StreamOpenMeta`: `AttachmentUpload`, `BrokerHttp`, `TcpTunnel`, `RemotePty`), typed `DaemonRequest`/`DaemonResponse`/`DaemonEvent`, checkpoint/port/identity/mesh/FS/PTY payloads, config options, telemetry, and secret redaction. |
+| `ra-proto` | `Mux v3` binary frame codec (`StreamOpenMeta`: `AttachmentUpload`, `BrokerHttp`, `TcpTunnel`, `RemotePty`), typed `DaemonRequest`/`DaemonResponse`/`SequencedEvent`/`NormalizedSessionEvent`, checkpoint/port/identity/mesh/FS/PTY payloads, config options, telemetry, and secret redaction. |
 | `ra-config` | Global `config.toml`, project `.remote-agents.toml`, sticky `context.toml`, XDG `AppPaths`, built-in + ACP CDN agent registry, cross-platform local credential discovery (`local_identity`), and optional `OsKeyringVault` (behind the `local-keyring` feature so `ra-daemon` stays 100% static `musl`). |
 | `ra-ssh` | `~/.ssh/config` + `ssh -G` target discovery, hardened OpenSSH subprocess transport, interactive PTY with scoped `-L` forwarding, SHA-256 + `flate2` gzip daemon auto-upgrade, and `stdio-bridge` launch. |
 | `ra-acp` | ACP v1/v2 process driver (`Client`) with bidirectional client callbacks (`fs/read_text_file`, `fs/write_text_file`, `terminal/*`), MCP stdio server injection, `codex app-server` native driver (`codex_native`), permission handling, and event/usage/config normalization. |
@@ -50,7 +50,7 @@ The agent binary runs **locally** on your main computer (using your local instal
 +------------------------------------------+          SSH stdio (Mux v3)          +------------------------------------------+
 | Local Machine                            | =====================================> | Remote SSH Host(s)                       |
 |                                          |   remote-agentsd stdio-bridge          |                                          |
-|  Local Agent CLI (claude / codex / ...)  |                                        |  remote-agentsd (only ~4 MB static bin)  |
+|  Local Agent CLI (claude / codex / ...)  |                                        |  remote-agentsd (static musl, ~4MB gz)  |
 |   |- ACP v1 fs/* & terminal/* callbacks  | <===================================== |   |- RemoteFsRead / Write / List / Search|
 |   `- Built-in stdio MCP bridge:          |   RemoteFs RPCs + RemotePty streams    |   `- RemotePtySpawn / Resize / Kill      |
 |       * internal-mcp-bridge (--teleport) |                                        |      (Zero remote Node.js / agent / auth)|
@@ -64,8 +64,8 @@ The agent binary runs **locally** on your main computer (using your local instal
 
 All communication between `remote-agents` and `remote-agentsd stdio-bridge` travels over OpenSSH standard input/output using length-delimited `Mux v3` frames (`ra-proto`):
 
-- **5-byte header**: `[channel_id: u32 big-endian][frame_type: u8]`.
-- **Channel `0` (`Control`)**: JSON-RPC `DaemonRequest`, `DaemonResponse`, and `DaemonEvent` frames (session lifecycle, attach/replay, prompts, config/mode updates, permission approvals, checkpoints, git diff, remote `@file` search, remote FS RPCs, and live-only `seq=0` notifications such as `IdentityBundleRefreshed` and `ListeningPortsChanged`).
+- **9-byte header**: `[u32 payload_len_be][u32 channel_id_be][u8 frame_type]`.
+- **Channel `0` (`Control`)**: `postcard`-serialized `DaemonRequest`, `DaemonResponse`, and `SequencedEvent` (`NormalizedSessionEvent`) frames (session lifecycle, attach/replay, prompts, config/mode updates, permission approvals, checkpoints, git diff, remote `@file` search, remote FS RPCs, and live-only `seq=0` notifications such as `IdentityBundleRefreshed` and `ListeningPortsChanged`).
 - **Odd channels (`ClientData`)**: Client-initiated streams tagged with `StreamOpenMeta`:
   - `AttachmentUpload` — staged `--attach` files and `Ctrl+V` clipboard PNGs (bounded to **10 MiB** per stream).
   - `TcpTunnel` — bidirectional TCP byte streams forwarding local `127.0.0.1:<local_port>` connections to remote `127.0.0.1:<remote_port>` (works even when `AllowTcpForwarding no` is enforced in `sshd_config`).
@@ -84,7 +84,7 @@ Because `Mux v3` multiplexes control, attachments, PTYs, port tunnels, and broke
 
 1. **Discovery**: Checks `REMOTE_AGENTS_DAEMON_BIN`, release bundle `share/remote-agents/remote-agentsd-linux-{x86_64,aarch64}`, `target/dist/`, `target/{arch}-unknown-linux-musl/{release,debug}/`, and sibling `target/{release,debug}/` paths.
 2. **Remote Probe**: Queries `uname -sm`, existing `~/.local/share/remote-agents/bin/remote-agentsd` SHA-256, `gzip` availability (`GZIP`/`NOGZIP`), and live daemon state via `status --json` + `/proc/<pid>/exe`.
-3. **Compressed Atomic Upload**: Compresses the binary on the fly with `flate2` gzip when remote `gzip` is present (typically ~4 MB over the wire), writes to a versioned staging file (`chmod 0755`), and atomically swaps the `remote-agentsd` symlink.
+3. **Compressed Atomic Upload**: Compresses the static `musl` binary (~12–13 MB ELF) on the fly with `flate2` gzip when remote `gzip` is present (~4–5 MB over the wire), writes to a versioned staging file (`chmod 0755`), and atomically swaps the `remote-agentsd` symlink.
 4. **Safe Restart Policy**: Automatically restarts `remote-agentsd` if its running binary SHA-256 is stale and `0` sessions are active; if sessions are running, leaves them undisturbed and recommends `remote-agents daemon restart --force <host>`.
 5. **Persistence**: Prefers `systemd-run --user --scope` when systemd user lingering is active, falling back to `--daemonize`.
 
@@ -92,20 +92,20 @@ Because `Mux v3` multiplexes control, attachments, PTYs, port tunnels, and broke
 
 - Allocates a session-scoped `0700` directory inside kernel RAM (`/run/user/<uid>/remote-agents/ephemeral-auth/<session_id>` or `/dev/shm`), verifying `tmpfs`/`ramfs` via `statfs` before writing `0600` credential files.
 - Injects isolated agent config environment variables (e.g., `CODEX_HOME`) into the child agent process.
-- Watches projected files every 500 ms via SHA-256 digest; when an OAuth2 provider rotates a single-use refresh token remotely, the daemon emits a live-only `DaemonEvent::IdentityBundleRefreshed` (never persisted to SQLite) so `ra-cli` atomically updates the main computer's credential store.
+- Watches projected files every 500 ms via SHA-256 digest; when an OAuth2 provider rotates a single-use refresh token remotely, the daemon emits a live-only `NormalizedSessionEvent::IdentityBundleRefreshed` (never persisted to SQLite) so `ra-cli` atomically updates the main computer's credential store.
 - Overwrites every projected byte with zeroes before unlinking on session stop or daemon shutdown.
 
 ### 3. Time-Travel Checkpoints (`WorkspaceSnapshotter`)
 
 - Before each remote prompt turn, `crates/ra-daemon/src/snapshots.rs` captures a shadow-Git tree snapshot using a separate `GIT_DIR` / `GIT_INDEX_FILE` under the daemon's state directory.
 - **Never touches the user's real `.git/index`, `HEAD`, or commit history**, respects `.gitignore`, and skips files larger than **10 MiB** (recording warnings in checkpoint metadata).
-- Stores checkpoint refs (`turn_index`, `tree_oid`, `prompt_preview`, `created_at`) in SQLite (`session_checkpoints`).
+- Stores checkpoint refs (`turn_number`, `commit_sha`, `prompt_preview`, `timestamp_ms`, `files_changed`, `added`, `removed`, `seq_anchor`) in SQLite (`session_checkpoints`).
 - Supports `/undo` (revert latest turn), `/rewind <turn>` (restore tracked and untracked files to any prior turn), `/fork <turn>` (create a fresh remote Git worktree checked out to that turn), and retention pruning (`session prune` / `sessions prune` with `VACUUM` + WAL truncation).
 
 ### 4. Port Discovery & `Mux v3` Tunneling
 
-- `crates/ra-daemon/src/port_watch.rs` scans `/proc/net/tcp` and `/proc/net/tcp6` for `LISTEN` sockets (`st == 0A`), correlates inodes to the session's descendant process tree, and broadcasts `DaemonEvent::ListeningPortsChanged`.
-- `remote-agents forward <host> <remote_port>` and TUI `/open <port>` bind `127.0.0.1:<local_port>` locally and pipe each accepted socket over a dedicated `Mux v3` `TcpTunnel` channel to remote `127.0.0.1:<remote_port>`.
+- `crates/ra-daemon/src/port_watch.rs` scans `/proc/net/tcp` and `/proc/net/tcp6` for `LISTEN` sockets (`st == 0A`), correlates inodes to the session's descendant process tree, and broadcasts `NormalizedSessionEvent::ListeningPortsChanged`.
+- `remote-agents forward <remote_port> [--local-port PORT] [--host HOST]` and TUI `/open <port>` bind `127.0.0.1:<local_port>` locally and pipe each accepted socket over a dedicated `Mux v3` `TcpTunnel` channel to remote `127.0.0.1:<remote_port>`.
 
 ### 5. Local IDE Bridge (`remote-agents acp`) & Headless Runner (`remote-agents exec`)
 

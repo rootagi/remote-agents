@@ -125,10 +125,10 @@ Type `/` in the composer to open fuzzy slash-command autocomplete (`Up`/`Down` +
 | `/hosts` | Show discovered/configured SSH hosts and inspect targets. |
 | `/takeover` | Reclaim single-writer controller lock when attached as a read-only observer. |
 | `/readonly` | Yield write lock and downgrade your attachment to read-only observer mode. |
-| `/attach [path\|id]` | Stage a local file attachment or switch to another session ID. |
-| `/worktree` | Inspect or switch git worktree context for isolated parallel edits. |
+| `/attach <path>` | Stage a local file or image attachment for upload on prompt submit. |
+| `/worktree` | Inspect the active remote workspace, git branch, and worktree context. |
 | `/secret` | View local keyring status (`Model B`) without exposing raw secret bytes. |
-| `/auth` | Check remote authentication status across agents (`Model A`). |
+| `/auth` | Display the session's active authentication mode (use `/secret` for `Model B`). |
 | `/audit` | Open the redacted `audit.jsonl` lifecycle log from the remote daemon. |
 | `/transcript` | Open the searchable transcript pager overlay (`Ctrl+T` / `Ctrl+O`). |
 | `/copy` | Copy the latest assistant response directly to your local clipboard. |
@@ -173,4 +173,4 @@ Type `/` in the composer to open fuzzy slash-command autocomplete (`Up`/`Down` +
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Composer | Insert literal newline without submitting. |
 | `Ctrl+V` | Composer | Paste clipboard text **or** stage a clipboard screenshot PNG pill (`[Image #1: WxH PNG]`). |
 | `Up` / `Down` | Single-line composer | Navigate previous prompt history. |
-| `j` / `k` / `↑` / `↓` | Pager overlays (`/diff`, `/transcript`) | Scroll line by line (`PgUp`/`PgDn`, `Ctrl+U`/`Ctrl+D` half-page, `g`/`G` top/bottom, `/` search, `y` copy, `q`/`Esc` close). |
+| `j` / `k` / `↑` / `↓` | Pager overlays (`/diff`, `/hosts`, `/mounts`, `/audit`, `/transcript`) | Scroll line by line (`PgUp`/`PgDn`, `Ctrl+U`/`Ctrl+D` half-page on static overlays, `g`/`G` top/bottom, `y` copy, `q`/`Esc` close; `/transcript` also supports `/` search and `Ctrl+O` detail toggle). |

@@ -28,7 +28,7 @@
 
 ### 1. Install
 
-**Linux (`x86_64`) & macOS (`x86_64` / `arm64`) — one-line installer with SHA-256 verificatio**
+**Linux (`x86_64`) & macOS (`x86_64` / `arm64`) — one-line installer with SHA-256 verification:**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rootagi/remote-agents/main/install.sh | sh
 ```
@@ -62,7 +62,7 @@ remote-agents --tui run codex gpu-box ~/repos/app
 remote-agents run claude gpu-box ~/repos/app --teleport
 ```
 
-### 3. Try the  Workflows
+### 3. Try the 2.0 Workflows
 
 ```bash
 # Multi-Host Mesh across laptop + staging API + GPU worker
@@ -143,7 +143,7 @@ Global flags available before or after subcommands: `--json`, `--config <PATH>`,
 | :--- | :--- | :--- |
 | **Setup & Diagnostics** | `install` / `doctor [--host HOST]` | Check local/remote prerequisites (`ssh`, `systemd` linger, Node.js >= 22, agent binaries, auth). |
 | **Hosts & Context** | `hosts` / `host add <ALIAS> <DEST>` / `host remove <ALIAS>` | Discover `~/.ssh/config` aliases and manage `[hosts.<alias>]` entries. |
-| | `agent [NAME]` / `agent install <AGENT>` / `agents [--host HOST]` | Select active agent, install remote agent runtimes, or probe capabilities & auth. |
+| | `agent [NAME]` / `agent install <NAME>` / `agents [--host HOST]` | Select active agent, install remote agent runtimes, or probe capabilities & auth. |
 | | `connect [HOST]` / `workspace [PATH]` / `disconnect` | View or set sticky profile context (`context.toml`). |
 | **Sessions** | `run <AGENT> <HOST> [PATH]` / `start` | Launch a session (`--teleport`, `--auth-mode`, `--worktree`, `--branch`, `--prompt`, `--attach-file`, `--permission`, `--native-codex`, `-y/--yes`). |
 | | `status [--host HOST]` / `sessions [--host HOST] [--all]` | Show active context/daemon status or list remote sessions. |
@@ -157,7 +157,7 @@ Global flags available before or after subcommands: `--json`, `--config <PATH>`,
 | | `acp --host <HOST> --agent <AGENT> [--workspace PATH]` | Local stdio ACP v1 server bridge for Zed, JetBrains, and Neovim. |
 | | `gateway [--host HOST] [--bind IP:PORT] [--ntfy-url URL]` | Pocket Mission Control mobile web UI + `ntfy` / Telegram push webhook dispatcher. |
 | | `forward <REMOTE_PORT> [--local-port PORT] [--host HOST]` | Tunnel a remote localhost port to `127.0.0.1` over `Mux v3` (works with `AllowTcpForwarding no`). |
-| **Auth & Secrets** | `auth status` / `auth login [AGENT] [HOST]` / `auth logout` | Inspect, run interactive/device OAuth login, or clear Model A remote credentials. |
+| **Auth & Secrets** | `auth status [--host HOST]` / `auth login [AGENT] [HOST]` / `auth logout [--agent AGENT] [--host HOST]` | Inspect, run interactive/device OAuth login, or clear Model A remote credentials. |
 | | `secret set <PROVIDER>` / `secret status` / `secret delete <PROVIDER>` | Manage API keys in your local OS keyring for Model B (`local-broker`). |
 | **Worktrees & Daemon** | `worktree create\|list\|remove` / `daemon status\|restart\|stop` | Manage isolated remote Git worktrees and the persistent `remote-agentsd` lifecycle. |
 

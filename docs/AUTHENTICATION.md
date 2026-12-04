@@ -39,17 +39,18 @@ auth_mode = "local_identity"
 
 | Agent | Local Credential Sources Checked |
 | :--- | :--- |
-| `codex` | `~/.codex/auth.json`, `OPENAI_API_KEY`, `CODEX_API_KEY` |
-| `claude` | `~/.claude/.credentials.json` (Linux/Windows), macOS Keychain (`Claude Code-credentials`), `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` |
+| `codex` | `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`), `CODEX_API_KEY`, `OPENAI_API_KEY` |
+| `claude` | `$CLAUDE_CONFIG_DIR/.credentials.json` (default `~/.claude/.credentials.json`), macOS Keychain (`Claude Code-credentials`), `~/.claude.json`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` |
 | `gemini` | `~/.gemini/oauth_creds.json`, `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
-| `antigravity` | `~/.config/agy/auth.json`, `~/.gemini/antigravity/auth.json`, `GEMINI_API_KEY` |
-| `opencode` | `~/.local/share/opencode/auth.json` (automatically skipped when using no-login free models since `login_optional = true`) |
+| `antigravity` | `~/.config/agy/auth.json`, `~/.gemini/antigravity/auth.json`, `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL` |
+| `opencode` | `$XDG_DATA_HOME/opencode/auth.json` (default `~/.local/share/opencode/auth.json`), `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` (prompting skipped when using free models since `login_optional = true`) |
+| `goose` | `~/.config/goose/secrets.yaml`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY` |
 
 ### How `LocalIdentity` Protects Both Disk and OAuth Tokens
 
 1. **One-time per-host consent**: On first connect to `<host>`, `remote-agents` prompts for confirmation before sharing your local login and records approved hosts in `trusted_identity_hosts` inside `config.toml`.
 2. **Kernel RAM-only projection (`statfs`)**: `remote-agentsd` creates a `0700` session directory under `/run/user/<uid>/remote-agents/ephemeral-auth/<session_id>` (or `/dev/shm`), verifies `TMPFS_MAGIC`/`RAMFS_MAGIC` via `statfs`, writes `0600` credential files, and isolates child env vars (such as `CODEX_HOME`).
-3. **Bidirectional OAuth refresh-token sync**: Single-use rotating refresh tokens (such as OpenAI/ChatGPT OAuth) would break your laptop's `~/.codex/auth.json` if refreshed remotely and discarded. `remote-agentsd` watches projected files every 500 ms via SHA-256 hash and emits a live-only `IdentityBundleRefreshed` frame so `ra-cli` atomically updates your laptop's local auth file.
+3. **Bidirectional OAuth refresh-token sync**: Single-use rotating refresh tokens (such as OpenAI/ChatGPT OAuth) would break your laptop's `~/.codex/auth.json` if refreshed remotely and discarded. `remote-agentsd` watches projected files every 500 ms via SHA-256 hash and emits a live-only `NormalizedSessionEvent::IdentityBundleRefreshed` frame so `ra-cli` atomically updates your laptop's local auth file.
 4. **Zero-trace cleanup**: On session stop or daemon shutdown, `remote-agentsd` overwrites projected bytes with zeroes and unlinks the `tmpfs` directory.
 
 ---
@@ -62,18 +63,18 @@ If the remote server has **no Node.js, no agent CLIs, no outbound internet, or i
 remote-agents --tui run --teleport claude airgapped-box /srv/app
 ```
 
-- Your local `claude` / `codex` / `gemini` / `agy` / `opencode` binary executes on your main computer using your existing local login and internet connection.
-- Only the static ~4 MB `remote-agentsd` binary is auto-uploaded over SSH.
+- Your local `claude` / `codex` / `gemini` / `agy` / `opencode` / `goose` binary executes on your main computer using your existing local login and internet connection.
+- Only the static `musl` `remote-agentsd` binary is auto-uploaded (gzip-compressed) over SSH.
 - All file reads, edits, searches, git diffs, and PTY shell commands run natively on the remote server over `Mux v3`.
 
 ---
 
 ## 3. Model A: Remote Host Authentication (`remote_storage`)
 
-Use `remote-agents auth status [HOST]` to inspect whether each agent on a remote host is authenticated:
+Use `remote-agents auth status [--host HOST] [--agent AGENT]` to inspect whether each agent on a remote host is authenticated:
 
 ```bash
-remote-agents auth status gpu-box
+remote-agents auth status --host gpu-box
 ```
 
 ### Interactive OAuth Login (`auth login`) & One-Key Install
@@ -81,18 +82,15 @@ remote-agents auth status gpu-box
 Trigger interactive authentication for any agent explicitly, or accept the automatic re-auth / one-key remote install prompt when starting a session:
 
 ```bash
-# Authenticate using positional [AGENT] [HOST] (or omit to use active context)
+# Authenticate using positional [AGENT] [HOST] (or `--agent` / `--host`, or omit to use active context)
 remote-agents auth login codex gpu-box
-
-# Explicitly request headless device-code login for Codex
-remote-agents auth login codex gpu-box --method device-code
 ```
 
 #### Automated Browser OAuth Tunnel (`-L 127.0.0.1:1455`) for Codex
 
 1. **Desktop check + port probe**: `remote-agents` checks for a local desktop session (requiring `SSH_CONNECTION` to be unset on Linux, plus `DISPLAY`/`WAYLAND_DISPLAY`, or macOS/Windows desktop) and checks whether local port `1455` is free.
 2. **Scoped SSH forward**: Opens an interactive PTY SSH session with `-t -o ExitOnForwardFailure=no -L 127.0.0.1:1455:127.0.0.1:1455` and runs `codex login`.
-3. **Automatic `--device-auth` fallback**: When running headless, nested over SSH, when port `1455` is busy, or when `--method device-code` is passed, automatically falls back to `codex login --device-auth`.
+3. **Automatic `--device-auth` fallback**: When running headless, nested over SSH (`SSH_CONNECTION` set), or when local port `1455` is busy, automatically falls back to `codex login --device-auth`.
 
 #### Remote Agent Binary Auto-Discovery (`_npx` & Adapters)
 
@@ -109,18 +107,18 @@ remote-agents auth login codex gpu-box --method device-code
 
 ### Remote Environment Variables (Allowlisted)
 
-`remote-agentsd` runs a bounded login-shell probe (`$SHELL -l -i -c 'env -0'`, timeout `daemon.env_probe_timeout_secs = 5`, disable with `REMOTE_AGENTS_SKIP_ENV_PROBE=1`) and passes only variables in the agent's `env_allowlist` plus `NO_BROWSER=1`:
+`remote-agentsd` runs a bounded login-shell probe (`$SHELL -l -i -c 'env -0'`, 5-second timeout; disable with `REMOTE_AGENTS_SKIP_ENV_PROBE=1`) and passes only base runtime variables plus keys in the agent's `env_allowlist` and `NO_BROWSER=1`:
 
-| Agent | Allowlisted Credential & API Env Vars |
+| Agent | Allowlisted Credential & Config Env Vars |
 | :--- | :--- |
-| `antigravity` | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GEMINI_BASE_URL` |
-| `claude` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `ANTHROPIC_BASE_URL` |
-| `codex` | `OPENAI_API_KEY`, `CODEX_API_KEY`, `OPENAI_BASE_URL` |
-| `gemini` | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_GEMINI_BASE_URL` |
-| `opencode` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` |
-| `goose` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` |
+| `antigravity` | `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `AGY_ADC_AUTH` |
+| `claude` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` |
+| `codex` | `CODEX_API_KEY`, `OPENAI_API_KEY`, `CODEX_PATH`, `NO_BROWSER` |
+| `gemini` | `GEMINI_API_KEY`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` |
+| `opencode` | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` |
+| `goose` | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY` |
 
-All agents also allow `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY` (and lowercase equivalents). Add custom variables via `[agents.<id>].env_allowlist` in [CONFIGURATION.md](CONFIGURATION.md#5-customizing-agents--overrides-agentsid).
+All agents also allow `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` (and lowercase equivalents), plus `SSL_CERT_FILE`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`, `LC_ALL`, `TERM`, `XDG_*`, and `DBUS_SESSION_BUS_ADDRESS`. Add custom variables via `[agents.<id>].env_allowlist` in [CONFIGURATION.md](CONFIGURATION.md#5-customizing-agents--overrides-agentsid).
 
 ### Remote Credential Files & Logout
 
@@ -136,7 +134,7 @@ All agents also allow `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY` (and 
 Revoke remote credentials with:
 
 ```bash
-remote-agents auth logout codex gpu-box
+remote-agents auth logout --agent codex --host gpu-box
 ```
 
 ---
@@ -174,6 +172,6 @@ Requests from the remote agent go to an ephemeral `127.0.0.1:0` proxy on the rem
 | :--- | :--- |
 | `LocalIdentity` says remote `tmpfs` unavailable | Remote host lacks a `tmpfs`/`ramfs` mount at `/run/user/<uid>` and `/dev/shm`. Use `--teleport` or `--auth-mode=local-broker` instead (disk fallback is intentionally refused). |
 | `Codex` prompts `refresh token was revoked` | Run `remote-agents auth login codex <host>` (or re-login locally and let `LocalIdentity` sync automatically). |
-| Browser OAuth callback fails on `127.0.0.1:1455` | Ensure local port `1455` is free and sshd permits loopback forwarding, or pass `--method device-code`. |
+| Browser OAuth callback fails on `127.0.0.1:1455` | Ensure local port `1455` is free and sshd permits loopback forwarding, or run headless (`SSH_CONNECTION` / unset `DISPLAY`) to trigger `--device-auth` automatically. |
 | `Model B` fails saying key missing in keyring | Run `remote-agents secret status` locally and ensure your OS keyring (Secret Service / Keychain / Credential Manager) is unlocked. |
-| `opencode` prompts for login even with free models | `opencode` is marked `login_optional = true` in 2.0—upgrade `remote-agentsd` (`remote-agents daemon restart gpu-box`) so the updated catalog is active. |
+| `opencode` prompts for login even with free models | `opencode` is marked `login_optional = true` in 2.0—upgrade `remote-agentsd` (`remote-agents daemon restart --host gpu-box`) so the updated catalog is active. |

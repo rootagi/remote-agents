@@ -31,7 +31,7 @@ See [docs/AUTHENTICATION.md](AUTHENTICATION.md) for setup details.
 - **Explicit per-host consent**: `remote-agents` never projects local credentials to an unknown host silently. On first use with a host, it prompts for confirmation and records approval in `trusted_identity_hosts` inside `config.toml` (only over `0600` local config).
 - **Kernel RAM-only enforcement (`statfs`)**: `EphemeralAuthManager` creates a `0700` session directory under `/run/user/<uid>/remote-agents/ephemeral-auth/<session_id>` (or `/dev/shm`) and verifies via Linux `statfs` that the filesystem magic is `TMPFS_MAGIC` or `RAMFS_MAGIC`. If neither is available, projection fails closed rather than silently writing tokens to SSD/NVMe.
 - **Zero-overwrite cleanup**: Projected `0600` credential files are overwritten with zero bytes before being unlinked on session stop or daemon shutdown.
-- **Non-persisted refresh sync**: `DaemonEvent::IdentityBundleRefreshed` is emitted as a live-only (`seq=0`) control frame and is **never** written to SQLite `session_events` or `audit.jsonl`.
+- **Non-persisted refresh sync**: `NormalizedSessionEvent::IdentityBundleRefreshed` is emitted as a live-only (`seq=0`) control frame and is **never** written to SQLite `session_events` or `audit.jsonl`.
 - **Trust boundary warning**: Because the remote agent process reads the projected credential from RAM, `root` or another process running as the same remote UID could inspect it while the session is active. For untrusted hosts, use `--teleport` or `--auth-mode=local-broker`.
 
 ### Model B (`local_broker`) SSRF Hardening

@@ -93,7 +93,7 @@ execution_mode = "remote"
 auto_forward_ports = false
 # Enable fullscreen TUI by default on interactive TTYs (override with --no-tui / --json)
 tui = false
-# Maximum historical events replayed when attaching to an existing session
+# Maximum historical events replayed when attaching (config schema field; daemon runtime currently replays full tail unless capped)
 attach_replay_limit = 500
 
 [ssh]
@@ -113,7 +113,7 @@ strict_host_key_checking = "yes"
 idle_timeout_secs = 0
 # Prefer `systemd-run --user` when user lingering is enabled
 prefer_systemd_user = true
-# Timeout (seconds) for probing the user's remote login shell PATH/env
+# Timeout schema field (seconds); runtime login-shell env probe uses a fixed 5s timeout unless REMOTE_AGENTS_SKIP_ENV_PROBE=1
 env_probe_timeout_secs = 5
 ```
 
