@@ -1,6 +1,6 @@
 # Terminal User Interface (TUI) Reference
 
-`remote-agents --tui` provides an owned-screen `TranscriptView`, interactive selection pickers (`ListSelectionView`), `Ctrl+V` clipboard screenshot vision pasting, Time-Travel checkpoint rollback/forking, live remote port discovery & `Mux v3` tunneling, unfocused terminal notifications, and copy-on-select clipboard integration.
+`remote-agents --tui` provides an owned-screen `TranscriptView` paired with a live semantic `SessionOutline`, a collapsible Table of Contents side rail (`Ctrl+B`), a fuzzy-searchable Outline / Jump modal (`/toc`, `Ctrl+P`), fast prompt/stage hopping, granular `/copy` & local `/export`, interactive selection pickers (`ListSelectionView`), `Ctrl+V` clipboard screenshot vision pasting, Time-Travel checkpoint rollback/forking, live remote port discovery & `Mux v3` tunneling, unfocused terminal notifications, and copy-on-select clipboard integration.
 
 ---
 
@@ -28,12 +28,15 @@ remote-agents --tui --inline run codex gpu-box ~/repos/app
 ### Fullscreen Viewport Anatomy
 
 1. **Session Welcome Header Card**: Displays `remote-agents` identity, active agent/model, execution mode (`remote` / `teleport` / `mesh`), remote host, workspace path, controller/observer status, live listening port badges, and shortcut hints.
-2. **Scrollable Transcript (`TranscriptView`)**:
-   - User prompts, rendered agent Markdown responses, dimmed italic Markdown thought blocks (`◦ ...`), grouped tool/command inspection cells, structured code diffs, checkpoint notifications, and active shimmer status during streaming.
-   - Smooth scroll state with a floating `"↓ Jump to latest"` pill whenever scrolled above the tail, and transient `"Copied"` toast confirmations on drag-select copy.
+2. **Scrollable Transcript (`TranscriptView`) + Optional TOC Side Rail**:
+   - Sticky prompt header at row `0` displaying `[Turn i/N · Stage]` and the active prompt preview when scrolled inside a turn (click to jump to prompt).
+   - User prompts, rendered agent Markdown responses, dimmed italic Markdown thought blocks (`◦ ...`), grouped tool/command inspection cells (foldable with `Ctrl+O`), structured code diffs, checkpoint notifications, and active shimmer status during streaming.
+   - Optional collapsible right-hand **Table of Contents (TOC) Side Rail** (`Ctrl+B` / `/toc side` on terminals `≥ 110` cols) synced live to the top visible cell.
+   - Smooth scroll state with a floating `"↓ Jump to latest"` pill whenever scrolled above the tail, and labeled `"✓ Copied <target> (...)"` toast confirmations.
 3. **Fixed Bottom Pane**:
-   - Multi-line composer (`>` prompt) with staged attachment/image pills (`[Image #1: 1280x720 PNG]`, `[File #1: spec.md]`), inline `/command` and `@file` (or `@alias:path` in `mesh`) popups, or bottom-pane modals (`/model`, `/reasoning`, `/mode`, `/rewind`, `/ports`, or permission approval prompt).
-   - **Telemetry Statusline**: Displays `model (effort) · ctx% · ports · [Controller | Read-Only] @ host · SSH OK`.
+   - Contextual mode footer (when `CopyMode`, `SelectMode`, incremental `Ctrl+F` search, or text selection is active).
+   - Multi-line composer (`>` prompt) with staged attachment/image pills (`[Image #1: 1280x720 PNG]`, `[File #1: spec.md]`), inline `/command` and `@file` (or `@alias:path` in `mesh`) popups, or bottom-pane modals (`/model`, `/reasoning`, `/mode`, `/copy`, `/rewind`, `/ports`, or permission approval prompt).
+   - **Telemetry Statusline**: Displays `model (effort) · Turn i/N · Folded · ctx% · ports · [Controller | Read-Only] @ host · SSH OK`.
 
 ---
 
@@ -130,8 +133,10 @@ Type `/` in the composer to open fuzzy slash-command autocomplete (`Up`/`Down` +
 | `/secret` | View local keyring status (`Model B`) without exposing raw secret bytes. |
 | `/auth` | Display the session's active authentication mode (use `/secret` for `Model B`). |
 | `/audit` | Open the redacted `audit.jsonl` lifecycle log from the remote daemon. |
-| `/transcript` | Open the searchable transcript pager overlay (`Ctrl+T` / `Ctrl+O`). |
-| `/copy` | Copy the latest assistant response directly to your local clipboard. |
+| `/toc [side]` | Open fuzzy-searchable Session Outline / Jump modal (`Ctrl+P` / `Alt+T`, alias `/outline`), or toggle the wide-terminal TOC side rail with `/toc side` (`Ctrl+B`). |
+| `/transcript` | Open the searchable full transcript pager overlay (`Ctrl+T`). |
+| `/copy [target]` | Open the contextual Copy Picker (`Alt+Y`), or copy directly: `last`, `turn [N]`, `turn-full [N]`, `prompt [N]`, `code`, `diff [N]`, `all`, `all-full`, `select`. |
+| `/export [path] [flags]` | Write clean Markdown to a local file (`--full`, `--qa`, `--turn N`), bypassing clipboard and `100 KB` OSC 52 limits. |
 | `/status` | Print connection, session ID, controller, SSH, and daemon telemetry summary. |
 | `/clear` | Clear visible transcript view state locally. |
 | `/detach` | Detach from the session while leaving the remote agent running on `remote-agentsd`. |
@@ -146,7 +151,36 @@ Type `/` in the composer to open fuzzy slash-command autocomplete (`Up`/`Down` +
 
 ---
 
-## 10. Keyboard Shortcuts
+## 10. Navigation, Table of Contents & Granular Copy / Export
+
+### Table of Contents: Side Rail (`Ctrl+B`) & Outline Modal (`/toc`, `Ctrl+P`)
+
+- **Collapsible TOC Side Rail (`Ctrl+B` or `/toc side`)**: Starts collapsed by default so the transcript remains full-width. On terminals `≥ 110` columns wide, `Ctrl+B` opens a right-aligned `OUTLINE (N)` rail (`26–38` cols) synced live to the viewport's top visible cell (auto-hiding cleanly if resized narrower; pressing `Ctrl+B` below `110` cols opens the modal instead). Supports mouse click-to-jump, clicking `▸`/`▾` chevrons to expand/collapse turns, clicking `[×]` to close, or clicking the header to focus keyboard navigation (`↑`/`↓`/`j`/`k`, `←`/`→`, `Enter`, `y`/`Y`).
+- **Interactive Outline / Jump Modal (`/toc`, `/outline`, `Ctrl+P`, or `Alt+T`)**: Works at any terminal width and in `--inline` mode:
+  - **Live viewport preview**: Moving the cursor live-scrolls `TranscriptView` behind the modal; `Enter` confirms the jump (pushing onto the jumplist) while `Esc` restores the exact pre-modal `TranscriptBookmark`.
+  - **Tree vs. flat stages (`Tab`) & stage filter pills (`1`–`7` / `Ctrl+F`)**: Filter to `All`, `Prompts`, `Answers`, `Diffs`, `Tools`, `Plans`, or `Errors`, and press `/` for fuzzy search across prompts, commands, filenames, and answers.
+  - **Single-key modal actions**: `←`/`→` (`h`/`l`) fold a turn, `e` expands/collapses all, `y` copies the highlighted stage (raw diff, tool output, plan, or clean Markdown), `Y` copies the turn (Q&A), `a` copies the turn (Full Trace), `r` loads the prompt into the composer for editing, and `w` rewinds to that turn's checkpoint.
+
+### Fast Prompt/Stage Hopping, Search & Detail Folding
+
+- **`Alt+Up` / `Alt+Down`**: Jump to previous/next user prompt.
+- **`Alt+[` / `Alt+]`**: Step stage-by-stage (`Prompt` → `Thought` → `Plan` → `Tools` → `Diff` → `Answer`) within or across turns.
+- **`Alt+Backspace`** (when composer is empty): Pop from the 16-entry `TranscriptBookmark` jumplist (also records `Esc` jump-to-latest).
+- **`Ctrl+F`**: Incremental literal search inside `TranscriptView` (`Enter` to lock reading, `Ctrl+N`/`Ctrl+P` to cycle matches, `Esc` to restore).
+- **`Ctrl+O`**: Toggle compact/expanded turn detail folding (`Folded` badge in statusline).
+
+### Granular Copy & Local Markdown Export (`/copy`, `/export`)
+
+`SessionOutline` coalesces stream-continuation chunks across tool interruptions into complete turn answers and preserves raw unified diffs and exec outputs, enabling zero-loss copying:
+
+- **`/copy` (no args) or `Alt+Y`**: Opens the contextual Copy Picker (`Last Answer` pre-selected at index `0` so `/copy` + `Enter` is instant), offering `Last Answer`, `Turn N (Q&A)`, `Turn N (Full Trace)`, `User Prompt`, `Unified Diff Patch`, `Pick Code Block / Quote (Alt+C)`, `Whole Session (Q&A)`, `Whole Session (Full Trace)`, `Keyboard Visual Select (Alt+V)`, and `Export to Local File (/export)`.
+- **Inline `/copy` targets**: `/copy last` (alias `answer`/`response`), `/copy turn [N]`, `/copy turn-full [N]`, `/copy prompt [N]`, `/copy code`, `/copy diff [N]`, `/copy all` (alias `session`), `/copy all-full`, and `/copy select`.
+- **Semantic Copy Mode (`Alt+C`) & Visual Select Mode (`Alt+V`)**: `Alt+C` cycles fenced code blocks, blockquotes, responses, and prompts (`↑`/`↓`/`j`/`k` + `Enter`); `Alt+V` activates Vim-style visual range selection (`hjkl`, `w`/`b`, `v`/`V`, `y`). Both display dynamic key hints in the mode footer.
+- **Local Export (`/export [path] [--full|--qa|--turn N]`)**: Writes clean Markdown directly to `./remote-agents-<host>-<short_sid>.md` (or `<path>`), bypassing clipboard and `100 KB` OSC 52 / tmux payload limits (also suggested automatically if an oversized copy fails).
+
+---
+
+## 11. Keyboard Shortcuts
 
 ### Global & Navigation
 
@@ -155,11 +189,21 @@ Type `/` in the composer to open fuzzy slash-command autocomplete (`Up`/`Down` +
 | `Ctrl+C` | Turn streaming (controller) | Cancel active agent turn. |
 | `Ctrl+C` | Idle or read-only observer | Exit client (remote session persists if detached). |
 | `Ctrl+D` | Empty composer | Detach cleanly from remote session. |
-| `Esc` | Scrolled up in owned screen | Jump back to latest transcript tail. |
+| `Esc` | Scrolled up in owned screen | Jump back to latest transcript tail (pushed to jumplist). |
 | `Esc` | At latest, turn running (controller) | Cancel active turn. |
+| `Ctrl+B` | Main screen | Toggle collapsible TOC side rail (`≥ 110` cols; opens Outline modal on narrower terminals). |
+| `Ctrl+P` / `Alt+T` | Main screen | Open fuzzy-searchable Session Outline / Jump modal (`/toc`). |
+| `Ctrl+F` | Owned screen | Start incremental in-transcript search (`Ctrl+N`/`Ctrl+P` matches). |
+| `Ctrl+O` | Owned screen | Toggle compact/expanded turn details folding (`Transcript` overlay in inline mode). |
+| `Alt+Up` / `Alt+Down` | Owned screen (no popup) | Jump to previous / next user prompt (turn). |
+| `Alt+[` / `Alt+]` | Owned screen (no popup) | Jump to previous / next stage (`Thought`, `Plan`, `Tools`, `Diff`, `Answer`). |
+| `Alt+Backspace` | Owned screen (empty composer) | Jump back (pop `TranscriptBookmark` jumplist). |
+| `Alt+Y` | Main screen | Open contextual Copy Picker (`/copy`). |
+| `Alt+C` | Owned screen | Enter Semantic `CopyMode` (cycle code blocks, quotes, responses). |
+| `Alt+V` | Owned screen | Enter Keyboard Visual `SelectMode` (`hjkl`, `v`/`V`, `y`). |
 | `Ctrl+G` | Main screen | Open remote `git diff` overlay. |
 | `Ctrl+S` | Main screen | Open remote sessions switcher overlay. |
-| `Ctrl+T` / `Ctrl+O` | Main screen | Open searchable full transcript overlay. |
+| `Ctrl+T` | Main screen | Open searchable full transcript overlay. |
 | `Ctrl+K` | Read-only observer mode | Request single-writer `/takeover` lock. |
 | `Ctrl+L` | Main screen | Repaint/clear terminal screen. |
 | `PgUp` / `PgDn` | Fullscreen transcript (no popup) | Scroll transcript by page. |

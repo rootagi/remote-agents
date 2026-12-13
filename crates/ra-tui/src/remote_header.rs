@@ -45,6 +45,8 @@ pub struct RemoteTelemetry {
     pub status_banner: Option<String>,
     pub execution_badge: Option<String>,
     pub execution_detail: Option<String>,
+    pub turn_indicator: Option<String>,
+    pub fold_indicator: bool,
 }
 
 impl RemoteTelemetry {
@@ -87,6 +89,8 @@ impl RemoteTelemetry {
             status_banner: None,
             execution_badge: None,
             execution_detail: None,
+            turn_indicator: None,
+            fold_indicator: false,
         }
     }
 
@@ -113,6 +117,22 @@ impl RemoteTelemetry {
             spans.push(Span::styled(
                 format!(" · {mode}"),
                 Style::default().fg(Color::DarkGray),
+            ));
+        }
+
+        if let Some(turn_badge) = &self.turn_indicator
+            && !turn_badge.is_empty()
+        {
+            spans.push(Span::styled(
+                format!(" · {turn_badge}"),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+
+        if self.fold_indicator {
+            spans.push(Span::styled(
+                " · Folded",
+                Style::default().fg(Color::Yellow),
             ));
         }
 

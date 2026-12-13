@@ -126,6 +126,7 @@ pub(crate) struct TranscriptView {
     area: Rect,
     last_rendered_width: u16,
     prompt_header_target: Option<(Rect, EntryKey)>,
+    prompt_header_badge: Option<String>,
     suppressed_prompt_header: Option<prompt_header::SuppressedHeader>,
     visible: Vec<VisibleRow>,
     selection: Option<Selection>,
@@ -173,6 +174,7 @@ impl Default for TranscriptView {
             area: Rect::default(),
             last_rendered_width: 0,
             prompt_header_target: None,
+            prompt_header_badge: None,
             suppressed_prompt_header: None,
             visible: Vec::new(),
             selection: None,
@@ -308,7 +310,14 @@ impl TranscriptView {
             // Freezing follow must preserve a header that yielded to the next visible prompt.
             self.suppressed_prompt_header = Some(header_position);
         } else if area.height >= 4
-            && prompt_header::line(cells, start.0, area.width, self.detailed).is_some()
+            && prompt_header::line(
+                cells,
+                start.0,
+                area.width,
+                self.detailed,
+                self.prompt_header_badge.as_deref(),
+            )
+            .is_some()
         {
             body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
             let resized = resized || previous_height != body.height;
@@ -319,9 +328,13 @@ impl TranscriptView {
             }
             // The bottom limit changes after reserving the header row.
             start = render_start(self);
-            if let Some((header, key)) =
-                prompt_header::line(cells, start.0, area.width, self.detailed)
-            {
+            if let Some((header, key)) = prompt_header::line(
+                cells,
+                start.0,
+                area.width,
+                self.detailed,
+                self.prompt_header_badge.as_deref(),
+            ) {
                 let header_area = Rect::new(area.x, area.y, area.width, /*height*/ 1);
                 header.render(header_area, buf);
                 self.prompt_header_target = Some((header_area, key));
@@ -844,6 +857,33 @@ impl TranscriptView {
 
     pub(crate) fn set_highlight(&mut self, index: Option<usize>) {
         self.highlight = index;
+    }
+
+    pub(crate) fn clear_highlight(&mut self) {
+        self.highlight = None;
+    }
+
+    pub(crate) fn set_prompt_header_badge(&mut self, badge: Option<String>) {
+        self.prompt_header_badge = badge;
+    }
+
+    pub(crate) fn is_copy_mode(&self) -> bool {
+        self.copy_mode.is_some()
+    }
+
+    pub(crate) fn is_search_active(&self) -> bool {
+        self.search.is_active()
+    }
+
+    /// Return the cell index currently anchored at the top of the viewport (if known).
+    pub(crate) fn top_visible_cell_index(&self) -> Option<usize> {
+        if let Some(first) = self.visible.first() {
+            return Some(first.index);
+        }
+        match self.position {
+            Position::Reading(anchor) => Some(anchor.index),
+            Position::Latest => None,
+        }
     }
 
     pub(crate) fn needs_history(&mut self, cells: &[Arc<dyn HistoryCell>]) -> bool {

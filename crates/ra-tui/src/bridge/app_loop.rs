@@ -32,7 +32,10 @@ use crate::tui::SelectionCopy;
 use crate::tui::TuiEvent;
 
 use super::session_widget::BridgeIntent;
+use super::session_widget::CopyPayloadFormat;
 use super::session_widget::RemoteSessionWidget;
+
+const OSC52_WARN_BYTES: usize = 100_000;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -164,7 +167,7 @@ pub async fn run_remote_tui<T: RemoteTuiTransport>(
 }
 
 struct ClipboardLoopState {
-    pending_copy: Option<(u64, usize)>,
+    pending_copy: Option<(u64, Option<String>, usize, usize)>,
     primary_owner: Option<Arc<()>>,
 }
 
@@ -179,10 +182,10 @@ impl ClipboardLoopState {
     fn poll(&mut self, tui: &mut tui::Tui, widget: &mut RemoteSessionWidget) -> bool {
         let mut updated = false;
         if let Some(&(completed_id, ref result)) = tui.clipboard.poll()
-            && let Some((pending_id, chars)) = self.pending_copy
+            && let Some((pending_id, ref label, chars, lines)) = self.pending_copy
             && completed_id == pending_id
         {
-            widget.show_copy_feedback(result, chars);
+            widget.show_labeled_copy_feedback(label.clone(), result, chars, lines);
             self.pending_copy = None;
             updated = true;
         }
@@ -977,15 +980,57 @@ async fn execute_intent<T: RemoteTuiTransport>(
                 }
             }
         }
-        BridgeIntent::CopyToClipboard { label, text } => {
+        BridgeIntent::CopyToClipboard {
+            label,
+            text,
+            format,
+        } => {
             let chars = text.chars().count();
-            let result = tui.copy_transcript_selection(&text, CopyFormat::PlainText);
+            let lines = text.lines().count();
+            let copy_format = match format {
+                CopyPayloadFormat::PlainText => CopyFormat::PlainText,
+                CopyPayloadFormat::Markdown => CopyFormat::Markdown,
+            };
+            let result = tui.copy_transcript_selection(&text, copy_format);
             if let Ok(CopyStatus::Pending(id)) = result {
-                clip_state.pending_copy = Some((id, chars));
+                clip_state.pending_copy = Some((id, Some(label.clone()), chars, lines));
             }
-            widget.show_copy_feedback(&result, chars);
-            if !widget.owned_screen {
-                widget.push_info_notice(format!("Copied {label} to clipboard."));
+            if let Err(ref err) = result
+                && text.len() > OSC52_WARN_BYTES
+            {
+                let kb = text.len() / 1024;
+                widget.push_warning_notice(format!(
+                    "{label} is {kb} KB (exceeds 100 KB OSC 52/tmux limit: {err}). Run `/export` to save locally, or `/copy all` for compact Q&A."
+                ));
+            }
+            widget.show_labeled_copy_feedback(Some(label.clone()), &result, chars, lines);
+            if !widget.owned_screen && result.is_ok() {
+                widget.push_info_notice(format!("Copied {label} ({chars} chars) to clipboard."));
+            }
+        }
+        BridgeIntent::ExportTranscript {
+            path,
+            content,
+            summary,
+        } => {
+            let export_path = std::path::PathBuf::from(&path);
+            if let Some(parent) = export_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            match tokio::fs::write(&export_path, content.as_bytes()).await {
+                Ok(()) => {
+                    let kb = content.len().div_ceil(1024);
+                    widget.push_info_notice(format!(
+                        "Exported {summary} -> {path} ({} bytes / ~{kb} KB)",
+                        content.len()
+                    ));
+                }
+                Err(err) => {
+                    widget
+                        .push_error_notice(format!("Failed to export transcript to {path}: {err}"));
+                }
             }
         }
         BridgeIntent::CopySelection {
@@ -995,11 +1040,12 @@ async fn execute_intent<T: RemoteTuiTransport>(
             clear_selection,
         } => {
             let chars = text.chars().count();
+            let lines = text.lines().count();
             let policy = SelectionCopy::on_select(copy_clipboard, publish_primary, clear_selection);
             let (result, owner) = tui.copy_selection(&text, CopyFormat::PlainText, policy, &text);
             clip_state.primary_owner = owner;
             if let Ok(CopyStatus::Pending(id)) = result {
-                clip_state.pending_copy = Some((id, chars));
+                clip_state.pending_copy = Some((id, None, chars, lines));
             }
             if copy_clipboard {
                 widget.show_copy_feedback(&result, chars);

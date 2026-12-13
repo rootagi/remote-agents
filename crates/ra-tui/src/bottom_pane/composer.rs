@@ -442,6 +442,9 @@ impl RemoteComposer {
                             | SlashCommand::Model
                             | SlashCommand::Reasoning
                             | SlashCommand::Mode
+                            | SlashCommand::Toc
+                            | SlashCommand::Copy
+                            | SlashCommand::Export
                     ) {
                         self.clear_after_submit();
                         if self.readonly && !cmd.allowed_in_readonly() {
