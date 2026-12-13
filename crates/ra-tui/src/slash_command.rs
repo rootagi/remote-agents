@@ -33,8 +33,10 @@ pub enum SlashCommand {
     Secret,
     Auth,
     Audit,
+    Toc,
     Transcript,
     Copy,
+    Export,
     Status,
     Clear,
     Detach,
@@ -71,8 +73,16 @@ impl SlashCommand {
             Self::Secret => "enter or update a Model B credential in the local OS keyring",
             Self::Auth => "show Model A / Model B broker authentication status",
             Self::Audit => "view recent remote daemon audit log entries",
+            Self::Toc => {
+                "open session table of contents / jump palette (Ctrl+P · Ctrl+B side rail · alias: /outline)"
+            }
             Self::Transcript => "open the full scrollable transcript viewer (Ctrl+T)",
-            Self::Copy => "copy the last assistant response to clipboard / OSC 52",
+            Self::Copy => {
+                "copy response, turn, prompt, code block, diff, or whole session (/copy [target])"
+            }
+            Self::Export => {
+                "export session or turn transcript to a local Markdown file (/export [path] [--full|--qa|--turn N])"
+            }
             Self::Status => "show remote session telemetry, SSH status, and token usage",
             Self::Clear => "clear the visible viewport",
             Self::Detach => "detach cleanly while keeping the remote session running",
@@ -100,6 +110,9 @@ impl SlashCommand {
                 | Self::Sessions
                 | Self::Audit
                 | Self::Diff
+                | Self::Toc
+                | Self::Copy
+                | Self::Export
         )
     }
 
@@ -120,8 +133,10 @@ impl SlashCommand {
                 | Self::Secret
                 | Self::Auth
                 | Self::Audit
+                | Self::Toc
                 | Self::Transcript
                 | Self::Copy
+                | Self::Export
                 | Self::Usage
                 | Self::Status
                 | Self::Clear
@@ -147,8 +162,10 @@ impl SlashCommand {
                 | Self::Open
                 | Self::Auth
                 | Self::Audit
+                | Self::Toc
                 | Self::Transcript
                 | Self::Copy
+                | Self::Export
                 | Self::Usage
                 | Self::Status
                 | Self::Clear
@@ -179,6 +196,7 @@ pub fn parse_builtin_slash_command(input: &str) -> Option<(SlashCommand, &str)> 
     };
     let cmd = match name {
         "effort" => SlashCommand::Reasoning,
+        "outline" => SlashCommand::Toc,
         other => other.parse::<SlashCommand>().ok()?,
     };
     Some((cmd, args))
@@ -217,5 +235,20 @@ mod tests {
         );
         assert!(!SlashCommand::Attach.allowed_in_readonly());
         assert!(!SlashCommand::Model.allowed_in_readonly());
+        assert!(SlashCommand::Toc.allowed_in_readonly());
+        assert!(SlashCommand::Export.allowed_in_readonly());
+        assert!(SlashCommand::Copy.supports_inline_args());
+        assert_eq!(
+            parse_builtin_slash_command("/outline"),
+            Some((SlashCommand::Toc, ""))
+        );
+        assert_eq!(
+            parse_builtin_slash_command("/toc side"),
+            Some((SlashCommand::Toc, "side"))
+        );
+        assert_eq!(
+            parse_builtin_slash_command("/export ./chat.md --full"),
+            Some((SlashCommand::Export, "./chat.md --full"))
+        );
     }
 }

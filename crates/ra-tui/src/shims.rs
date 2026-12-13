@@ -906,6 +906,17 @@ pub(crate) mod app_event {
         },
         SelectMode(String),
         RewindToCheckpoint(u32),
+        CopyPayload {
+            label: String,
+            text: String,
+            markdown: bool,
+        },
+        EnterCopyMode,
+        EnterSelectMode,
+        ExportTranscript {
+            full_trace: bool,
+            turn_number: Option<usize>,
+        },
     }
 }
 

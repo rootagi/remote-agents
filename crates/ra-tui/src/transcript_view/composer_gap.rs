@@ -10,8 +10,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 pub(super) struct CopyFeedback {
+    pub(super) label: Option<String>,
     pub(super) result: Result<CopyStatus, ()>,
     pub(super) characters: usize,
+    pub(super) lines: usize,
     expires_at: Option<Instant>,
 }
 
@@ -51,6 +53,16 @@ impl TranscriptView {
         result: &Result<CopyStatus, String>,
         characters: usize,
     ) {
+        self.show_labeled_copy_feedback(None, result, characters, 0);
+    }
+
+    pub(crate) fn show_labeled_copy_feedback(
+        &mut self,
+        label: Option<String>,
+        result: &Result<CopyStatus, String>,
+        characters: usize,
+        lines: usize,
+    ) {
         if result == &Ok(CopyStatus::Busy)
             && self
                 .copy_feedback
@@ -60,8 +72,10 @@ impl TranscriptView {
             return;
         }
         self.copy_feedback = Some(CopyFeedback {
+            label,
             result: result.as_ref().copied().map_err(|_| ()),
             characters,
+            lines,
             expires_at: (!matches!(result, Ok(CopyStatus::Pending(_))))
                 .then(|| Instant::now() + Duration::from_secs(/*secs*/ 5)),
         });
@@ -117,28 +131,55 @@ impl TranscriptView {
 impl CopyFeedback {
     fn line(&self, width: u16) -> Line<'static> {
         let characters = self.characters;
-        let labels = match self.result {
-            Ok(CopyStatus::Confirmed) => [
+        let labels = match (self.label.as_deref(), self.result) {
+            (Some(label), Ok(CopyStatus::Confirmed)) => {
+                let detail = if self.lines > 1 {
+                    format!("{characters} chars · {} lines", self.lines)
+                } else {
+                    format!("{characters} chars")
+                };
+                [
+                    format!("✓ Copied {label} ({detail})"),
+                    format!("✓ Copied {label} ({characters} chars)"),
+                    format!("✓ Copied {label}"),
+                ]
+            }
+            (Some(label), Ok(CopyStatus::Pending(_))) => [
+                format!("Copying {label} ({characters} chars)…"),
+                format!("Copying {label}…"),
+                "Copying…".into(),
+            ],
+            (Some(label), Ok(CopyStatus::Unconfirmed)) => [
+                format!("Copied {label} · paste to verify"),
+                format!("Copied {label}"),
+                "Copy unconfirmed".into(),
+            ],
+            (Some(label), Err(())) => [
+                format!("Copy {label} failed · use /export"),
+                "Copy failed · /export".into(),
+                "Copy failed".into(),
+            ],
+            (_, Ok(CopyStatus::Confirmed)) => [
                 format!("Copied {characters} chars to host clipboard"),
                 format!("Copied {characters} chars"),
                 "Copied".into(),
             ],
-            Ok(CopyStatus::Pending(_)) => [
+            (_, Ok(CopyStatus::Pending(_))) => [
                 format!("Copying {characters} chars…"),
                 "Copying…".into(),
                 "Copying…".into(),
             ],
-            Ok(CopyStatus::Busy) => [
+            (_, Ok(CopyStatus::Busy)) => [
                 "Copy already in progress".into(),
                 "Copy in progress".into(),
                 "Copy busy".into(),
             ],
-            Ok(CopyStatus::Unconfirmed) => [
+            (_, Ok(CopyStatus::Unconfirmed)) => [
                 "Copy sent to terminal · paste to verify".into(),
                 "Copy sent · verify paste".into(),
                 "Copy unconfirmed".into(),
             ],
-            Err(()) => [
+            (_, Err(())) => [
                 "Copy failed · try again".into(),
                 "Copy failed".into(),
                 "Copy failed".into(),

@@ -20,6 +20,7 @@ pub(super) fn line(
     first: usize,
     width: u16,
     detailed: bool,
+    badge: Option<&str>,
 ) -> Option<(Line<'static>, EntryKey)> {
     // A prompt that is still visible supplies its own context. Only pin a preceding prompt.
     if width < 16
@@ -54,17 +55,25 @@ pub(super) fn line(
     } else {
         message
     };
+    let mut spans = vec![if prompt.is_spoken() {
+        "› ".red().bold()
+    } else {
+        "› ".bold().dim()
+    }];
+    if let Some(badge) = badge
+        && !badge.is_empty()
+    {
+        spans.push(ratatui::text::Span::styled(
+            format!("{badge} "),
+            ratatui::style::Style::default()
+                .fg(crate::style::accent_color())
+                .bold(),
+        ));
+    }
+    spans.push(message.into());
     Some((
         truncate_line_with_ellipsis_if_overflow(
-            Line::from(vec![
-                if prompt.is_spoken() {
-                    "› ".red().bold()
-                } else {
-                    "› ".bold().dim()
-                },
-                message.into(),
-            ])
-            .style(crate::style::history_prompt_style()),
+            Line::from(spans).style(crate::style::history_prompt_style()),
             usize::from(width.saturating_sub(1)),
         ),
         EntryKey::cell(&cells[index]),

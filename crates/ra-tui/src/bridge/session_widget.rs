@@ -60,6 +60,11 @@ use crate::history_cell::new_error_event;
 use crate::history_cell::new_info_event;
 use crate::history_cell::new_warning_event;
 use crate::keymap::RuntimeKeymap;
+use crate::motion::MotionMode;
+use crate::outline::SessionExportMeta;
+use crate::outline::SessionOutline;
+use crate::outline_modal::OutlineModalAction;
+use crate::outline_modal::OutlineModalState;
 use crate::pager_overlay::Overlay;
 use crate::readonly_banner::ReadOnlyGuard;
 use crate::remote_header::RemoteTelemetry;
@@ -76,11 +81,26 @@ use crate::streaming::controller::StreamController;
 use crate::style::accent_color;
 use crate::style::secondary_text_style;
 use crate::terminal_hyperlinks::HyperlinkLine;
+use crate::toc_rail::TOC_RAIL_MIN_TERMINAL_WIDTH;
+use crate::toc_rail::TocRailAction;
+use crate::toc_rail::TocRailState;
+use crate::toc_rail::rail_width_for_terminal;
+use crate::transcript_view::TranscriptBookmark;
 use crate::transcript_view::TranscriptView;
 use crate::transcript_view::ViewAction;
 use crate::tui::FrameRequester;
 
 use super::event_translator;
+
+const MAX_JUMP_HISTORY: usize = 16;
+
+/// Clipboard payload encoding format for `BridgeIntent::CopyToClipboard`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyPayloadFormat {
+    #[default]
+    PlainText,
+    Markdown,
+}
 
 /// Side-effect intents emitted by `RemoteSessionWidget` for `app_loop` to execute over RPC/local OS.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +161,12 @@ pub enum BridgeIntent {
     CopyToClipboard {
         label: String,
         text: String,
+        format: CopyPayloadFormat,
+    },
+    ExportTranscript {
+        path: String,
+        content: String,
+        summary: String,
     },
     CopySelection {
         text: String,
@@ -162,6 +188,10 @@ pub struct RemoteSessionWidget {
     pub(crate) overlay: Option<Overlay>,
     pub sessions_modal: Option<SessionsOverlayState>,
     pub secret_modal: Option<SecretModalState>,
+    pub outline_modal: Option<OutlineModalState>,
+    pub toc_rail: TocRailState,
+    pub outline: SessionOutline,
+    pub fold_turn_details: bool,
     pub queued_prompts: VecDeque<String>,
     pub latest_plan: Vec<String>,
     pub config_options: Vec<SessionConfigOptionSummary>,
@@ -173,11 +203,13 @@ pub struct RemoteSessionWidget {
     history: Vec<Arc<dyn HistoryCell>>,
     pending_scrollback: Vec<Line<'static>>,
     stream_controller: Option<StreamController>,
+    active_response_markdown: String,
     active_thought: String,
     active_exec_cell: Option<ExecCell>,
     live_tail_revision: u64,
     last_assistant_markdown: Option<String>,
     last_user_prompt: Option<String>,
+    jump_history: Vec<TranscriptBookmark>,
     status_indicator: Option<StatusIndicatorWidget>,
     status_timer: StatusTimer,
     frame_requester: FrameRequester,
@@ -218,6 +250,10 @@ impl RemoteSessionWidget {
             overlay: None,
             sessions_modal: None,
             secret_modal: None,
+            outline_modal: None,
+            toc_rail: TocRailState::default(),
+            outline: SessionOutline::new(),
+            fold_turn_details: false,
             queued_prompts: VecDeque::new(),
             latest_plan: Vec::new(),
             config_options: Vec::new(),
@@ -227,11 +263,13 @@ impl RemoteSessionWidget {
             history: Vec::new(),
             pending_scrollback: Vec::new(),
             stream_controller: None,
+            active_response_markdown: String::new(),
             active_thought: String::new(),
             active_exec_cell: None,
             live_tail_revision: 0,
             last_assistant_markdown: None,
             last_user_prompt: None,
+            jump_history: Vec::new(),
             status_indicator: None,
             status_timer: StatusTimer::default(),
             frame_requester,
@@ -251,8 +289,103 @@ impl RemoteSessionWidget {
         self.transcript_view.show_copy_feedback(result, characters);
     }
 
+    pub fn show_labeled_copy_feedback(
+        &mut self,
+        label: Option<String>,
+        result: &Result<CopyStatus, String>,
+        characters: usize,
+        lines: usize,
+    ) {
+        self.transcript_view
+            .show_labeled_copy_feedback(label, result, characters, lines);
+    }
+
     pub fn is_picker_open(&self) -> bool {
         self.list_picker.is_some()
+    }
+
+    pub fn is_outline_modal_open(&self) -> bool {
+        self.outline_modal.is_some()
+    }
+
+    pub fn is_toc_rail_visible(&self) -> bool {
+        self.owned_screen && self.toc_rail.is_visible(self.viewport_width)
+    }
+
+    pub fn active_outline_location(&self) -> Option<(usize, Option<usize>)> {
+        if !self.transcript_view.is_following()
+            && let Some(top_cell) = self.transcript_view.top_visible_cell_index()
+            && let Some(loc) = self.outline.locate(top_cell)
+        {
+            return Some(loc);
+        }
+        self.outline.latest_turn_index().map(|turn_idx| {
+            let stage_idx = self
+                .outline
+                .turn(turn_idx)
+                .and_then(|t| t.stages.len().checked_sub(1));
+            (turn_idx, stage_idx)
+        })
+    }
+
+    pub fn focused_turn_index(&self) -> Option<usize> {
+        self.active_outline_location().map(|(t, _)| t)
+    }
+
+    pub fn open_outline_modal(&mut self) {
+        let active = self.active_outline_location();
+        let bookmark = if self.owned_screen {
+            Some(self.transcript_view.bookmark(&self.history))
+        } else {
+            None
+        };
+        self.outline_modal = Some(OutlineModalState::new(&self.outline, active, bookmark));
+    }
+
+    pub fn toggle_toc_rail(&mut self) {
+        if self.owned_screen && rail_width_for_terminal(self.viewport_width).is_some() {
+            self.toc_rail.open = !self.toc_rail.open;
+            if !self.toc_rail.open {
+                self.toc_rail.focused = false;
+                self.toc_rail.clear_area();
+            }
+        } else {
+            self.open_outline_modal();
+        }
+    }
+
+    pub fn toggle_fold_turn_details(&mut self) {
+        self.fold_turn_details = !self.fold_turn_details;
+        let active_exec = self
+            .active_exec_cell
+            .as_ref()
+            .map(|c| c as &dyn HistoryCell);
+        self.transcript_view
+            .sync_turn_details(&self.history, self.fold_turn_details, active_exec);
+    }
+
+    pub fn is_transcript_following(&self) -> bool {
+        self.transcript_view.is_following()
+    }
+
+    pub fn top_visible_cell_index(&self) -> Option<usize> {
+        self.transcript_view.top_visible_cell_index()
+    }
+
+    pub fn is_copy_mode_active(&self) -> bool {
+        self.transcript_view.is_copy_mode()
+    }
+
+    pub fn is_select_mode_active(&self) -> bool {
+        self.transcript_view.is_select_mode()
+    }
+
+    pub fn is_search_active(&self) -> bool {
+        self.transcript_view.is_search_active()
+    }
+
+    pub fn jump_history_len(&self) -> usize {
+        self.jump_history.len()
     }
 
     pub fn set_viewport_width(&mut self, width: u16) {
@@ -391,8 +524,13 @@ impl RemoteSessionWidget {
         if let Some(sc) = &mut self.stream_controller {
             let (cell, _more) = sc.on_commit_tick();
             if let Some(cell) = cell {
-                self.commit_cell(cell);
+                let idx = self.commit_cell(cell);
+                self.outline
+                    .record_response_cell(idx, &self.active_response_markdown);
             }
+        }
+        if self.owned_screen && self.transcript_view.is_search_active() {
+            let _ = self.transcript_view.advance_search(&self.history);
         }
         if let Some(indicator) = &mut self.status_indicator {
             indicator.prepare_frame(now);
@@ -424,7 +562,7 @@ impl RemoteSessionWidget {
             } => {
                 self.telemetry.agent_id = agent_id.clone();
                 self.telemetry.workspace = cwd.clone();
-                self.commit_cell(event_translator::build_session_welcome_cell(
+                let idx = self.commit_cell(event_translator::build_session_welcome_cell(
                     &agent_id,
                     self.telemetry.active_model.as_deref(),
                     &self.telemetry.host_alias,
@@ -432,6 +570,7 @@ impl RemoteSessionWidget {
                     &upstream_session_id,
                     self.telemetry.execution_detail.as_deref(),
                 ));
+                self.outline.record_unindexed_cell(idx);
             }
             NormalizedSessionEvent::StateChanged { status, detail } => {
                 self.telemetry.session_status = status;
@@ -461,12 +600,14 @@ impl RemoteSessionWidget {
                 self.flush_active_stream();
                 self.flush_active_thought();
                 self.flush_active_exec();
-                self.commit_cell(event_translator::build_user_cell(text));
+                let idx = self.commit_cell(event_translator::build_user_cell(text.clone()));
+                self.outline.start_turn(idx, text);
             }
             NormalizedSessionEvent::MessageChunk { text } => {
                 self.last_user_prompt = None;
                 self.flush_active_thought();
                 self.flush_active_exec();
+                self.active_response_markdown.push_str(&text);
                 let cwd = PathBuf::from(&self.telemetry.workspace);
                 let width = Some(usize::from(self.viewport_width).saturating_sub(2));
                 let sc = self.stream_controller.get_or_insert_with(|| {
@@ -482,7 +623,9 @@ impl RemoteSessionWidget {
                 // Commit immediately-ready wrapped markdown lines so scrollback stays live.
                 let (cell, _) = sc.on_commit_tick();
                 if let Some(cell) = cell {
-                    self.commit_cell(cell);
+                    let idx = self.commit_cell(cell);
+                    self.outline
+                        .record_response_cell(idx, &self.active_response_markdown);
                 }
                 self.ensure_status_indicator("Responding");
             }
@@ -584,11 +727,16 @@ impl RemoteSessionWidget {
                 self.telemetry.listening_ports = ports;
             }
             NormalizedSessionEvent::CheckpointCaptured { checkpoint } => {
-                self.push_info_notice(format!(
-                    "Checkpoint saved: Turn {} ({})",
-                    checkpoint.turn_number,
-                    &checkpoint.commit_sha[..checkpoint.commit_sha.len().min(7)],
-                ));
+                let idx = self.commit_cell(Box::new(new_info_event(
+                    format!(
+                        "Checkpoint saved: Turn {} ({})",
+                        checkpoint.turn_number,
+                        &checkpoint.commit_sha[..checkpoint.commit_sha.len().min(7)],
+                    ),
+                    None,
+                )));
+                self.outline
+                    .record_checkpoint(idx, checkpoint.turn_number, &checkpoint.commit_sha);
             }
             NormalizedSessionEvent::ToolCallDiff { diffs, .. } => {
                 self.flush_active_stream();
@@ -599,12 +747,14 @@ impl RemoteSessionWidget {
                     &self.telemetry.workspace,
                     width,
                 );
-                self.commit_cell(cell);
+                let idx = self.commit_cell(cell);
+                self.outline.record_diff(idx, &diffs);
             }
             NormalizedSessionEvent::PlanUpdate { entries } => {
                 self.flush_active_stream();
                 self.latest_plan = entries.clone();
-                self.commit_cell(event_translator::build_plan_cell(&entries));
+                let idx = self.commit_cell(event_translator::build_plan_cell(&entries));
+                self.outline.record_plan(idx, &entries);
             }
             NormalizedSessionEvent::PermissionRequested {
                 approval_id,
@@ -638,21 +788,24 @@ impl RemoteSessionWidget {
                 {
                     self.approval_view = None;
                 }
+                let approved = matches!(decision, PermissionDecision::Selected(_));
                 let summary = match decision {
                     PermissionDecision::Selected(id) => format!("approved ({id})"),
                     PermissionDecision::Cancelled => "denied / cancelled".to_string(),
                 };
-                self.commit_cell(event_translator::build_system_pill_cell(
+                let idx = self.commit_cell(event_translator::build_system_pill_cell(
                     "Permission",
-                    summary,
+                    summary.clone(),
                     Color::Green,
                 ));
+                self.outline.record_permission(idx, approved, summary);
             }
             NormalizedSessionEvent::TurnCompleted { stop_reason } => {
                 self.last_user_prompt = None;
                 self.flush_active_thought();
                 self.flush_active_exec();
                 self.flush_active_stream();
+                self.outline.complete_active_turn(&stop_reason);
                 self.telemetry.session_status = SessionStatus::Idle;
                 self.composer.set_task_running(false);
                 self.status_indicator = None;
@@ -662,11 +815,12 @@ impl RemoteSessionWidget {
                     && norm != "endturn"
                     && norm != "completed"
                 {
-                    self.commit_cell(event_translator::build_system_pill_cell(
+                    let idx = self.commit_cell(event_translator::build_system_pill_cell(
                         "Turn",
                         format!("completed ({stop_reason})"),
                         Color::DarkGray,
                     ));
+                    self.outline.record_unindexed_cell(idx);
                 }
                 // Dequeue next queued prompt if we are the Controller
                 if !self.readonly_guard.is_read_only()
@@ -676,13 +830,23 @@ impl RemoteSessionWidget {
                 }
             }
             NormalizedSessionEvent::Notice { level, message } => {
-                self.commit_cell(event_translator::build_notice_cell(&level, message));
+                let lower = level.to_ascii_lowercase();
+                let idx =
+                    self.commit_cell(event_translator::build_notice_cell(&level, message.clone()));
+                if matches!(lower.as_str(), "error" | "err" | "warn" | "warning") {
+                    let is_error = matches!(lower.as_str(), "error" | "err");
+                    self.outline.record_error_or_warning(idx, is_error, message);
+                } else {
+                    self.outline.record_unindexed_cell(idx);
+                }
             }
             NormalizedSessionEvent::AuthRequired { message } => {
                 self.telemetry.session_status = SessionStatus::WaitingApproval;
-                self.commit_cell(Box::new(new_warning_event(format!(
+                let notice = format!(
                     "Authentication required: {message} — run /secret to configure local OS keyring"
-                ))));
+                );
+                let idx = self.commit_cell(Box::new(new_warning_event(notice.clone())));
+                self.outline.record_error_or_warning(idx, false, notice);
                 intents.push(BridgeIntent::OpenSecretModal);
             }
             NormalizedSessionEvent::AgentExited {
@@ -702,7 +866,8 @@ impl RemoteSessionWidget {
                         stderr_tail.trim()
                     )
                 };
-                self.commit_cell(Box::new(new_error_event(detail)));
+                let idx = self.commit_cell(Box::new(new_error_event(detail.clone())));
+                self.outline.record_error_or_warning(idx, true, detail);
             }
             NormalizedSessionEvent::ControllerChanged {
                 new_controller,
@@ -808,17 +973,29 @@ impl RemoteSessionWidget {
     }
 
     /// Handle a terminal mouse event in fullscreen owned-screen mode (wheel scroll,
-    /// drag selection, double/triple-click, Shift-click extend, follow pill).
+    /// drag selection, double/triple-click, Shift-click extend, follow pill, TOC side rail).
     pub fn handle_mouse_event(&mut self, mouse: MouseEvent) -> Vec<BridgeIntent> {
         let mut intents = Vec::new();
         if !self.owned_screen
             || self.overlay.is_some()
             || self.sessions_modal.is_some()
             || self.secret_modal.is_some()
+            || self.outline_modal.is_some()
             || self.list_picker.is_some()
         {
             return intents;
         }
+        if self.toc_rail.is_visible(self.viewport_width)
+            && self.toc_rail.contains(mouse.column, mouse.row)
+        {
+            let active_turn = self.focused_turn_index();
+            let action = self
+                .toc_rail
+                .handle_mouse(mouse, &self.outline, active_turn);
+            self.handle_toc_rail_action(action, &mut intents);
+            return intents;
+        }
+        self.transcript_view.clear_highlight();
         if let Some(action) = self.transcript_view.handle_mouse(mouse, &self.history) {
             self.handle_transcript_view_action(action, &mut intents);
         }
@@ -865,8 +1042,18 @@ impl RemoteSessionWidget {
         if self.overlay.is_some() || self.sessions_modal.is_some() || self.secret_modal.is_some() {
             return intents;
         }
+        if let Some(modal) = &mut self.outline_modal {
+            let action = modal.handle_paste(&text, &self.outline);
+            self.handle_outline_modal_action(action, &mut intents);
+            return intents;
+        }
         if let Some(picker) = &mut self.list_picker {
             let _ = picker.handle_paste(text);
+            return intents;
+        }
+        if self.owned_screen && self.transcript_view.is_search_editing() {
+            let _ = self.transcript_view.paste_search(&text);
+            self.advance_search_steps();
             return intents;
         }
         let action = self.composer.handle_paste(text);
@@ -901,6 +1088,33 @@ impl RemoteSessionWidget {
                 }
                 AppEvent::RewindToCheckpoint(turn_number) => {
                     intents.push(BridgeIntent::RewindToTurn(turn_number));
+                }
+                AppEvent::CopyPayload {
+                    label,
+                    text,
+                    markdown,
+                } => {
+                    intents.push(BridgeIntent::CopyToClipboard {
+                        label,
+                        text,
+                        format: if markdown {
+                            CopyPayloadFormat::Markdown
+                        } else {
+                            CopyPayloadFormat::PlainText
+                        },
+                    });
+                }
+                AppEvent::EnterCopyMode => {
+                    self.enter_copy_mode();
+                }
+                AppEvent::EnterSelectMode => {
+                    self.enter_select_mode();
+                }
+                AppEvent::ExportTranscript {
+                    full_trace,
+                    turn_number,
+                } => {
+                    self.emit_export_intent(None, full_trace, turn_number, intents);
                 }
                 _ => {}
             }
@@ -956,6 +1170,13 @@ impl RemoteSessionWidget {
             return intents;
         }
 
+        // 2b. Interactive Outline / Jump modal (/toc, Ctrl+P, Alt+T)
+        if let Some(modal) = &mut self.outline_modal {
+            let action = modal.handle_key(key, &self.outline);
+            self.handle_outline_modal_action(action, &mut intents);
+            return intents;
+        }
+
         // 3. Fullscreen pager overlay (Transcript / Diff / Audit / Hosts)
         if let Some(overlay) = &mut self.overlay {
             let viewport = Rect::new(0, 0, self.viewport_width, 30);
@@ -967,6 +1188,7 @@ impl RemoteSessionWidget {
                 intents.push(BridgeIntent::CopyToClipboard {
                     label: "overlay".into(),
                     text,
+                    format: CopyPayloadFormat::PlainText,
                 });
             }
             if overlay.is_done() {
@@ -975,7 +1197,7 @@ impl RemoteSessionWidget {
             return intents;
         }
 
-        // 4. Interactive bottom-pane picker (/model, /reasoning, /mode)
+        // 4. Interactive bottom-pane picker (/model, /reasoning, /mode, /copy)
         if let Some(picker) = &mut self.list_picker {
             if matches!(
                 (key.code, key.modifiers),
@@ -990,6 +1212,30 @@ impl RemoteSessionWidget {
                 self.list_picker = None;
             }
             self.drain_app_events(&mut intents);
+            return intents;
+        }
+
+        // 4b. Focused TOC Side Rail keyboard navigation
+        if self.owned_screen
+            && self.toc_rail.focused
+            && self.toc_rail.is_visible(self.viewport_width)
+        {
+            let active_turn = self.focused_turn_index();
+            let action = self.toc_rail.handle_key(key, &self.outline, active_turn);
+            self.handle_toc_rail_action(action, &mut intents);
+            return intents;
+        }
+
+        // 4c. Active TranscriptView interactive modes (Search editing, CopyMode, SelectMode)
+        if self.owned_screen
+            && (self.transcript_view.is_search_editing()
+                || self.transcript_view.is_copy_mode()
+                || self.transcript_view.is_select_mode())
+        {
+            if let Some(action) = self.transcript_view.handle_key(key, &self.history) {
+                self.handle_transcript_view_action(action, &mut intents);
+            }
+            self.advance_search_steps();
             return intents;
         }
 
@@ -1024,7 +1270,66 @@ impl RemoteSessionWidget {
                 return intents;
             }
             (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
-                self.open_transcript_overlay();
+                if self.owned_screen {
+                    self.toggle_fold_turn_details();
+                } else {
+                    self.open_transcript_overlay();
+                }
+                return intents;
+            }
+            (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
+                self.toggle_toc_rail();
+                return intents;
+            }
+            (KeyCode::Char('p'), KeyModifiers::CONTROL)
+            | (KeyCode::Char('t'), KeyModifiers::ALT) => {
+                self.open_outline_modal();
+                return intents;
+            }
+            (KeyCode::Char('f'), KeyModifiers::CONTROL) if self.owned_screen => {
+                self.transcript_view.clear_highlight();
+                self.transcript_view.begin_search();
+                self.advance_search_steps();
+                return intents;
+            }
+            (KeyCode::Char('y'), KeyModifiers::ALT) => {
+                self.open_copy_picker();
+                return intents;
+            }
+            (KeyCode::Char('c'), KeyModifiers::ALT) if self.owned_screen => {
+                self.enter_copy_mode();
+                return intents;
+            }
+            (KeyCode::Char('v'), KeyModifiers::ALT) if self.owned_screen => {
+                self.enter_select_mode();
+                return intents;
+            }
+            (KeyCode::Up, KeyModifiers::ALT) if self.owned_screen && !self.composer.has_popup() => {
+                self.hop_turn(false);
+                return intents;
+            }
+            (KeyCode::Down, KeyModifiers::ALT)
+                if self.owned_screen && !self.composer.has_popup() =>
+            {
+                self.hop_turn(true);
+                return intents;
+            }
+            (KeyCode::Char('['), KeyModifiers::ALT)
+                if self.owned_screen && !self.composer.has_popup() =>
+            {
+                self.hop_stage(false);
+                return intents;
+            }
+            (KeyCode::Char(']'), KeyModifiers::ALT)
+                if self.owned_screen && !self.composer.has_popup() =>
+            {
+                self.hop_stage(true);
+                return intents;
+            }
+            (KeyCode::Backspace, KeyModifiers::ALT)
+                if self.owned_screen && self.composer.is_empty() =>
+            {
+                let _ = self.pop_jump_bookmark();
                 return intents;
             }
             (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
@@ -1034,7 +1339,13 @@ impl RemoteSessionWidget {
             (KeyCode::Esc, KeyModifiers::NONE)
                 if !self.composer.has_popup() && self.approval_view.is_none() =>
             {
+                if self.owned_screen && self.transcript_view.is_search_active() {
+                    let _ = self.transcript_view.handle_key(key, &self.history);
+                    return intents;
+                }
                 if self.owned_screen && !self.transcript_view.is_following() {
+                    self.push_jump_bookmark();
+                    self.transcript_view.clear_highlight();
                     self.transcript_view.jump_to_latest();
                     return intents;
                 }
@@ -1081,11 +1392,14 @@ impl RemoteSessionWidget {
                 || matches!(key.code, KeyCode::PageUp | KeyCode::PageDown))
             && let Some(action) = self.transcript_view.handle_key(key, &self.history)
         {
+            self.transcript_view.clear_highlight();
             self.handle_transcript_view_action(action, &mut intents);
+            self.advance_search_steps();
             return intents;
         }
 
         // 8. Multi-line composer
+        self.transcript_view.clear_highlight();
         let action = self.composer.handle_key_event(key);
         self.handle_composer_action(action, &mut intents);
         intents
@@ -1270,16 +1584,20 @@ impl RemoteSessionWidget {
                 let limit = args.parse::<usize>().unwrap_or(50).clamp(1, 500);
                 intents.push(BridgeIntent::RequestAuditTail { limit });
             }
+            SlashCommand::Toc => {
+                let arg = args.trim().to_ascii_lowercase();
+                if matches!(arg.as_str(), "side" | "rail" | "toggle") {
+                    self.toggle_toc_rail();
+                } else {
+                    self.open_outline_modal();
+                }
+            }
             SlashCommand::Transcript => self.open_transcript_overlay(),
             SlashCommand::Copy => {
-                if let Some(text) = &self.last_assistant_markdown {
-                    intents.push(BridgeIntent::CopyToClipboard {
-                        label: "last response".into(),
-                        text: text.clone(),
-                    });
-                } else {
-                    self.push_info_notice("No assistant response to copy yet.");
-                }
+                self.handle_copy_command(&args, intents);
+            }
+            SlashCommand::Export => {
+                self.handle_export_command(&args, intents);
             }
             SlashCommand::Status => {
                 let role = event_translator::role_label(self.telemetry.role);
@@ -1547,6 +1865,727 @@ impl RemoteSessionWidget {
         ));
     }
 
+    fn export_meta(&self) -> (String, String) {
+        let short_sid = self.telemetry.session_id.to_string();
+        let short_sid = short_sid[..short_sid.len().min(8)].to_string();
+        (self.telemetry.session_id.to_string(), short_sid)
+    }
+
+    fn default_export_path(&self) -> String {
+        let (_, short_sid) = self.export_meta();
+        let host_clean: String = self
+            .telemetry
+            .host_alias
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let host_part = host_clean.trim_matches('-');
+        let host_part = if host_part.is_empty() {
+            "session"
+        } else {
+            host_part
+        };
+        format!("./remote-agents-{host_part}-{short_sid}.md")
+    }
+
+    fn emit_export_intent(
+        &mut self,
+        path_override: Option<String>,
+        full_trace: bool,
+        turn_number: Option<usize>,
+        intents: &mut Vec<BridgeIntent>,
+    ) {
+        let (full_sid, _) = self.export_meta();
+        let meta = SessionExportMeta {
+            session_id: &full_sid,
+            host_alias: &self.telemetry.host_alias,
+            workspace: &self.telemetry.workspace,
+            agent_id: &self.telemetry.agent_id,
+            model: self.telemetry.active_model.as_deref(),
+        };
+        let (content, summary) = if let Some(turn_no) = turn_number {
+            let Some((turn_idx, _)) = self.outline.turn_by_number(turn_no) else {
+                self.push_info_notice(format!(
+                    "Turn {turn_no} not found (session has {} turns).",
+                    self.outline.turn_count()
+                ));
+                return;
+            };
+            let Some(md) = self.outline.format_turn_markdown(turn_idx, full_trace) else {
+                self.push_info_notice(format!("Turn {turn_no} has no content to export."));
+                return;
+            };
+            let kind = if full_trace { "Full Trace" } else { "Q&A" };
+            (md, format!("Turn {turn_no} ({kind})"))
+        } else {
+            if self.outline.is_empty() {
+                self.push_info_notice("No session turns to export yet.");
+                return;
+            }
+            let md = self.outline.format_session_markdown(&meta, full_trace);
+            let kind = if full_trace { "Full Trace" } else { "Q&A" };
+            (
+                md,
+                format!("Session ({} turns · {kind})", self.outline.turn_count()),
+            )
+        };
+        let path = path_override.unwrap_or_else(|| self.default_export_path());
+        intents.push(BridgeIntent::ExportTranscript {
+            path,
+            content,
+            summary,
+        });
+    }
+
+    fn handle_export_command(&mut self, args: &str, intents: &mut Vec<BridgeIntent>) {
+        let mut full_trace = false;
+        let mut turn_number: Option<usize> = None;
+        let mut path_override: Option<String> = None;
+
+        let mut iter = args.split_whitespace();
+        while let Some(tok) = iter.next() {
+            match tok {
+                "--full" => full_trace = true,
+                "--qa" => full_trace = false,
+                "--turn" => {
+                    if let Some(n) = iter.next().and_then(|s| s.parse::<usize>().ok()) {
+                        turn_number = Some(n);
+                    } else {
+                        self.push_info_notice("Usage: /export [path] [--full|--qa|--turn <N>]");
+                        return;
+                    }
+                }
+                other if other.starts_with("--turn=") => {
+                    if let Some(n) = other.trim_start_matches("--turn=").parse::<usize>().ok() {
+                        turn_number = Some(n);
+                    } else {
+                        self.push_info_notice("Usage: /export [path] [--full|--qa|--turn <N>]");
+                        return;
+                    }
+                }
+                other if !other.starts_with("--") && path_override.is_none() => {
+                    path_override = Some(other.to_string());
+                }
+                _ => {}
+            }
+        }
+        self.emit_export_intent(path_override, full_trace, turn_number, intents);
+    }
+
+    fn resolve_target_turn(&self, raw_arg: Option<&str>) -> Option<usize> {
+        if let Some(arg) = raw_arg
+            && let Ok(turn_no) = arg.parse::<usize>()
+        {
+            return self.outline.turn_by_number(turn_no).map(|(idx, _)| idx);
+        }
+        self.focused_turn_index()
+            .or_else(|| self.outline.latest_turn_index())
+    }
+
+    fn handle_copy_command(&mut self, args: &str, intents: &mut Vec<BridgeIntent>) {
+        let trimmed = args.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("menu") {
+            self.open_copy_picker();
+            return;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+        let rest: Vec<&str> = parts.collect();
+        let first_arg = rest.first().copied();
+
+        match sub.as_str() {
+            "last" | "answer" | "response" => {
+                let target = self
+                    .resolve_target_turn(first_arg)
+                    .and_then(|idx| {
+                        self.outline
+                            .turn_response_markdown(idx)
+                            .map(|md| (idx + 1, md))
+                    })
+                    .or_else(|| {
+                        self.outline
+                            .latest_response_markdown()
+                            .map(|(idx, md)| (idx + 1, md))
+                    })
+                    .or_else(|| self.last_assistant_markdown.clone().map(|md| (0, md)));
+                if let Some((turn_no, text)) = target {
+                    let label = if turn_no > 0 {
+                        format!("Turn {turn_no} Answer")
+                    } else {
+                        "Last Answer".to_string()
+                    };
+                    intents.push(BridgeIntent::CopyToClipboard {
+                        label,
+                        text,
+                        format: CopyPayloadFormat::Markdown,
+                    });
+                } else {
+                    self.push_info_notice("No assistant response to copy yet.");
+                }
+            }
+            "turn" | "turn-full" => {
+                let full_trace = sub == "turn-full" || rest.contains(&"--full");
+                let num_arg = rest.iter().copied().find(|t| !t.starts_with("--"));
+                let Some(turn_idx) = self.resolve_target_turn(num_arg) else {
+                    self.push_info_notice("No matching turn to copy.");
+                    return;
+                };
+                let Some(text) = self.outline.format_turn_markdown(turn_idx, full_trace) else {
+                    self.push_info_notice("Turn has no copyable content.");
+                    return;
+                };
+                let kind = if full_trace { "Full" } else { "Q&A" };
+                intents.push(BridgeIntent::CopyToClipboard {
+                    label: format!("Turn {} ({kind})", turn_idx + 1),
+                    text,
+                    format: CopyPayloadFormat::Markdown,
+                });
+            }
+            "prompt" => {
+                let Some(turn_idx) = self.resolve_target_turn(first_arg) else {
+                    self.push_info_notice("No matching user prompt to copy.");
+                    return;
+                };
+                if let Some(turn) = self.outline.turn(turn_idx)
+                    && !turn.prompt_text.trim().is_empty()
+                {
+                    intents.push(BridgeIntent::CopyToClipboard {
+                        label: format!("Turn {} Prompt", turn.turn_number),
+                        text: turn.prompt_text.clone(),
+                        format: CopyPayloadFormat::PlainText,
+                    });
+                } else {
+                    self.push_info_notice("Selected turn has no prompt text.");
+                }
+            }
+            "diff" => {
+                let Some(turn_idx) = self.resolve_target_turn(first_arg) else {
+                    self.push_info_notice("No matching turn found for diff copy.");
+                    return;
+                };
+                if let Some(patch) = self.outline.turn_diff_patch(turn_idx) {
+                    intents.push(BridgeIntent::CopyToClipboard {
+                        label: format!("Turn {} Diff", turn_idx + 1),
+                        text: patch,
+                        format: CopyPayloadFormat::PlainText,
+                    });
+                } else {
+                    self.push_info_notice(format!("Turn {} has no file diffs.", turn_idx + 1));
+                }
+            }
+            "code" => {
+                self.enter_copy_mode();
+            }
+            "select" => {
+                self.enter_select_mode();
+            }
+            "all" | "session" | "all-full" | "session-full" => {
+                let full_trace = sub.ends_with("-full") || rest.contains(&"--full");
+                if self.outline.is_empty() {
+                    self.push_info_notice("No session turns to copy yet.");
+                    return;
+                }
+                let (full_sid, _) = self.export_meta();
+                let meta = SessionExportMeta {
+                    session_id: &full_sid,
+                    host_alias: &self.telemetry.host_alias,
+                    workspace: &self.telemetry.workspace,
+                    agent_id: &self.telemetry.agent_id,
+                    model: self.telemetry.active_model.as_deref(),
+                };
+                let text = self.outline.format_session_markdown(&meta, full_trace);
+                let kind = if full_trace { "Full" } else { "Q&A" };
+                intents.push(BridgeIntent::CopyToClipboard {
+                    label: format!(
+                        "Whole Session ({} turns · {kind})",
+                        self.outline.turn_count()
+                    ),
+                    text,
+                    format: CopyPayloadFormat::Markdown,
+                });
+            }
+            _ => {
+                self.push_info_notice(
+                    "Usage: /copy [last|turn [N]|turn-full [N]|prompt [N]|code|diff [N]|all|all-full|select]",
+                );
+            }
+        }
+    }
+
+    /// Open the contextual Copy Picker (`Last Answer` pre-selected at index 0).
+    pub fn open_copy_picker(&mut self) {
+        let turn_count = self.outline.turn_count();
+        let focused_idx = self
+            .focused_turn_index()
+            .or_else(|| self.outline.latest_turn_index());
+
+        let mut items: Vec<SelectionItem> = Vec::new();
+
+        // 1. Last / Focused Answer (index 0 so `/copy` + Enter is instant)
+        let answer_payload = focused_idx
+            .and_then(|idx| {
+                self.outline
+                    .turn_response_markdown(idx)
+                    .map(|md| (format!("Turn {} Answer", idx + 1), md))
+            })
+            .or_else(|| {
+                self.outline
+                    .latest_response_markdown()
+                    .map(|(idx, md)| (format!("Turn {} Answer", idx + 1), md))
+            })
+            .or_else(|| {
+                self.last_assistant_markdown
+                    .clone()
+                    .map(|md| ("Last Answer".to_string(), md))
+            });
+        if let Some((label, text)) = answer_payload {
+            let chars = text.chars().count();
+            items.push(SelectionItem {
+                name: format!("{label} (Markdown)"),
+                description: Some(format!("Clean merged assistant response · {chars} chars")),
+                dismiss_on_select: true,
+                actions: vec![Box::new(move |tx: &AppEventSender| {
+                    tx.send(AppEvent::CopyPayload {
+                        label: label.clone(),
+                        text: text.clone(),
+                        markdown: true,
+                    });
+                })],
+                ..SelectionItem::default()
+            });
+        }
+
+        // 2-5. Turn-scoped targets
+        if let Some(turn_idx) = focused_idx
+            && let Some(turn) = self.outline.turn(turn_idx)
+        {
+            let turn_no = turn.turn_number;
+            if let Some(qa) = self.outline.format_turn_markdown(turn_idx, false) {
+                let chars = qa.chars().count();
+                let label = format!("Turn {turn_no} (Q&A)");
+                items.push(SelectionItem {
+                    name: format!("Turn {turn_no} — Prompt + Answer (Q&A)"),
+                    description: Some(format!("Clean Markdown without tool logs · {chars} chars")),
+                    dismiss_on_select: true,
+                    actions: vec![Box::new(move |tx: &AppEventSender| {
+                        tx.send(AppEvent::CopyPayload {
+                            label: label.clone(),
+                            text: qa.clone(),
+                            markdown: true,
+                        });
+                    })],
+                    ..SelectionItem::default()
+                });
+            }
+            if let Some(full) = self.outline.format_turn_markdown(turn_idx, true) {
+                let chars = full.chars().count();
+                let label = format!("Turn {turn_no} (Full Trace)");
+                items.push(SelectionItem {
+                    name: format!("Turn {turn_no} — Full Trace"),
+                    description: Some(format!(
+                        "Prompt, thoughts, plan, tools, diffs, and answer · {chars} chars"
+                    )),
+                    dismiss_on_select: true,
+                    actions: vec![Box::new(move |tx: &AppEventSender| {
+                        tx.send(AppEvent::CopyPayload {
+                            label: label.clone(),
+                            text: full.clone(),
+                            markdown: true,
+                        });
+                    })],
+                    ..SelectionItem::default()
+                });
+            }
+            if !turn.prompt_text.trim().is_empty() {
+                let prompt = turn.prompt_text.clone();
+                let preview = turn.prompt_preview.clone();
+                let label = format!("Turn {turn_no} Prompt");
+                items.push(SelectionItem {
+                    name: format!("Turn {turn_no} — User Prompt"),
+                    description: Some(preview),
+                    dismiss_on_select: true,
+                    actions: vec![Box::new(move |tx: &AppEventSender| {
+                        tx.send(AppEvent::CopyPayload {
+                            label: label.clone(),
+                            text: prompt.clone(),
+                            markdown: false,
+                        });
+                    })],
+                    ..SelectionItem::default()
+                });
+            }
+            if let Some(patch) = self.outline.turn_diff_patch(turn_idx) {
+                let lines = patch.lines().count();
+                let label = format!("Turn {turn_no} Diff");
+                items.push(SelectionItem {
+                    name: format!("Turn {turn_no} — Unified Diff Patch"),
+                    description: Some(format!("Raw patch ready for `git apply` · {lines} lines")),
+                    dismiss_on_select: true,
+                    actions: vec![Box::new(move |tx: &AppEventSender| {
+                        tx.send(AppEvent::CopyPayload {
+                            label: label.clone(),
+                            text: patch.clone(),
+                            markdown: false,
+                        });
+                    })],
+                    ..SelectionItem::default()
+                });
+            }
+        }
+
+        // Interactive CopyMode (code blocks / quotes / responses)
+        if self.owned_screen && !self.history.is_empty() {
+            items.push(SelectionItem {
+                name: "Pick Code Block / Quote (Copy Mode · Alt+C)".to_string(),
+                description: Some(
+                    "Visually cycle fenced code blocks, quotes, and responses".into(),
+                ),
+                dismiss_on_select: true,
+                actions: vec![Box::new(|tx: &AppEventSender| {
+                    tx.send(AppEvent::EnterCopyMode);
+                })],
+                ..SelectionItem::default()
+            });
+        }
+
+        // Whole Session Q&A & Full Trace
+        if turn_count > 0 {
+            let (full_sid, _) = self.export_meta();
+            let meta = SessionExportMeta {
+                session_id: &full_sid,
+                host_alias: &self.telemetry.host_alias,
+                workspace: &self.telemetry.workspace,
+                agent_id: &self.telemetry.agent_id,
+                model: self.telemetry.active_model.as_deref(),
+            };
+            let qa_doc = self.outline.format_session_markdown(&meta, false);
+            let qa_chars = qa_doc.chars().count();
+            let qa_label = format!("Whole Session ({turn_count} turns · Q&A)");
+            items.push(SelectionItem {
+                name: format!("Whole Session — Clean Q&A ({turn_count} turns)"),
+                description: Some(format!("All prompts and final answers · {qa_chars} chars")),
+                dismiss_on_select: true,
+                actions: vec![Box::new(move |tx: &AppEventSender| {
+                    tx.send(AppEvent::CopyPayload {
+                        label: qa_label.clone(),
+                        text: qa_doc.clone(),
+                        markdown: true,
+                    });
+                })],
+                ..SelectionItem::default()
+            });
+
+            let full_doc = self.outline.format_session_markdown(&meta, true);
+            let full_chars = full_doc.chars().count();
+            let full_label = format!("Whole Session ({turn_count} turns · Full)");
+            items.push(SelectionItem {
+                name: format!("Whole Session — Full Trace ({turn_count} turns)"),
+                description: Some(format!(
+                    "Complete Markdown including tools, thoughts, and diffs · {full_chars} chars"
+                )),
+                dismiss_on_select: true,
+                actions: vec![Box::new(move |tx: &AppEventSender| {
+                    tx.send(AppEvent::CopyPayload {
+                        label: full_label.clone(),
+                        text: full_doc.clone(),
+                        markdown: true,
+                    });
+                })],
+                ..SelectionItem::default()
+            });
+        }
+
+        if self.owned_screen && !self.history.is_empty() {
+            items.push(SelectionItem {
+                name: "Keyboard Visual Select (Select Mode · Alt+V)".to_string(),
+                description: Some("Vim-style hjkl/v/V/y range selection in transcript".into()),
+                dismiss_on_select: true,
+                actions: vec![Box::new(|tx: &AppEventSender| {
+                    tx.send(AppEvent::EnterSelectMode);
+                })],
+                ..SelectionItem::default()
+            });
+        }
+
+        if turn_count > 0 {
+            let default_path = self.default_export_path();
+            items.push(SelectionItem {
+                name: "Export Session to Local Markdown File (/export)".to_string(),
+                description: Some(format!(
+                    "Writes to {default_path} (bypasses clipboard limits)"
+                )),
+                dismiss_on_select: true,
+                actions: vec![Box::new(|tx: &AppEventSender| {
+                    tx.send(AppEvent::ExportTranscript {
+                        full_trace: true,
+                        turn_number: None,
+                    });
+                })],
+                ..SelectionItem::default()
+            });
+        }
+
+        if items.is_empty() {
+            self.push_info_notice("Nothing to copy yet — wait for a prompt or assistant response.");
+            return;
+        }
+
+        let title = match focused_idx {
+            Some(idx) if turn_count > 0 => {
+                format!("Copy from Session (Turn {}/{turn_count})", idx + 1)
+            }
+            _ => "Copy from Session".to_string(),
+        };
+        let params = SelectionViewParams {
+            title: Some(title),
+            subtitle: Some(
+                "Enter copy selected · ↑/↓ navigate · type to filter · Esc cancel".into(),
+            ),
+            is_searchable: true,
+            search_placeholder: Some("Filter copy targets...".into()),
+            initial_selected_idx: Some(0),
+            items,
+            ..SelectionViewParams::default()
+        };
+        self.list_picker = Some(ListSelectionView::new(
+            params,
+            self.app_event_tx.clone(),
+            self.keymap.list.clone(),
+        ));
+    }
+
+    fn enter_copy_mode(&mut self) {
+        if !self.owned_screen {
+            self.push_info_notice("Semantic Copy Mode requires fullscreen viewport mode.");
+            return;
+        }
+        self.transcript_view.clear_highlight();
+        if !self.transcript_view.begin_copy_mode(&self.history, None) {
+            self.push_info_notice("No copyable response or prompt in transcript yet.");
+        }
+    }
+
+    fn enter_select_mode(&mut self) {
+        if !self.owned_screen {
+            self.push_info_notice("Keyboard Select Mode requires fullscreen viewport mode.");
+            return;
+        }
+        self.transcript_view.clear_highlight();
+        if !self.transcript_view.begin_select_mode(&self.history) {
+            self.push_info_notice("No transcript content to select yet.");
+        }
+    }
+
+    fn push_jump_bookmark(&mut self) {
+        if !self.owned_screen {
+            return;
+        }
+        if self.jump_history.len() >= MAX_JUMP_HISTORY {
+            self.jump_history.remove(0);
+        }
+        let bm = self.transcript_view.bookmark(&self.history);
+        self.jump_history.push(bm);
+    }
+
+    fn pop_jump_bookmark(&mut self) -> bool {
+        if let Some(bm) = self.jump_history.pop() {
+            self.transcript_view.restore_bookmark(bm);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn jump_to_cell_with_highlight(&mut self, cell_index: usize) {
+        if !self.owned_screen || self.history.is_empty() {
+            return;
+        }
+        let clamped = cell_index.min(self.history.len().saturating_sub(1));
+        self.push_jump_bookmark();
+        self.transcript_view.jump_to_entry(&self.history, clamped);
+        self.transcript_view.set_highlight(Some(clamped));
+    }
+
+    fn hop_turn(&mut self, forward: bool) {
+        let current_cell = if self.transcript_view.is_following() {
+            None
+        } else {
+            self.transcript_view.top_visible_cell_index()
+        };
+        let target_turn = if forward {
+            self.outline.next_turn_index(current_cell)
+        } else {
+            self.outline.prev_turn_index(current_cell)
+        };
+        if let Some(turn_idx) = target_turn
+            && let Some(turn) = self.outline.turn(turn_idx)
+        {
+            self.jump_to_cell_with_highlight(turn.prompt_cell_index);
+        }
+    }
+
+    fn hop_stage(&mut self, forward: bool) {
+        let current_cell = if self.transcript_view.is_following() {
+            None
+        } else {
+            self.transcript_view.top_visible_cell_index()
+        };
+        let target_stage = if forward {
+            self.outline.next_stage(current_cell)
+        } else {
+            self.outline.prev_stage(current_cell)
+        };
+        if let Some((turn_idx, stage_idx)) = target_stage
+            && let Some(stage) = self
+                .outline
+                .turn(turn_idx)
+                .and_then(|t| t.stages.get(stage_idx))
+        {
+            self.jump_to_cell_with_highlight(stage.cell_range.start);
+        }
+    }
+
+    fn handle_outline_modal_action(
+        &mut self,
+        action: OutlineModalAction,
+        intents: &mut Vec<BridgeIntent>,
+    ) {
+        match action {
+            OutlineModalAction::None => {}
+            OutlineModalAction::PreviewJump(cell_idx) => {
+                if self.owned_screen && !self.history.is_empty() {
+                    let clamped = cell_idx.min(self.history.len().saturating_sub(1));
+                    self.transcript_view.jump_to_entry(&self.history, clamped);
+                    self.transcript_view.set_highlight(Some(clamped));
+                }
+            }
+            OutlineModalAction::ConfirmJump(cell_idx) => {
+                if let Some(mut modal) = self.outline_modal.take()
+                    && let Some(bm) = modal.take_bookmark()
+                {
+                    if self.jump_history.len() >= MAX_JUMP_HISTORY {
+                        self.jump_history.remove(0);
+                    }
+                    self.jump_history.push(bm);
+                }
+                if self.owned_screen && !self.history.is_empty() {
+                    let clamped = cell_idx.min(self.history.len().saturating_sub(1));
+                    self.transcript_view.jump_to_entry(&self.history, clamped);
+                    self.transcript_view.set_highlight(Some(clamped));
+                }
+            }
+            OutlineModalAction::Cancel => {
+                if let Some(mut modal) = self.outline_modal.take()
+                    && let Some(bm) = modal.take_bookmark()
+                {
+                    self.transcript_view.restore_bookmark(bm);
+                }
+            }
+            OutlineModalAction::CopyStage {
+                turn_idx,
+                stage_idx,
+            } => {
+                if let Some(turn) = self.outline.turn(turn_idx)
+                    && let Some(stage) = turn.stages.get(stage_idx)
+                    && let Some((label, text, is_md)) = stage.copy_payload(turn.turn_number)
+                {
+                    intents.push(BridgeIntent::CopyToClipboard {
+                        label,
+                        text,
+                        format: if is_md {
+                            CopyPayloadFormat::Markdown
+                        } else {
+                            CopyPayloadFormat::PlainText
+                        },
+                    });
+                }
+            }
+            OutlineModalAction::CopyTurn {
+                turn_idx,
+                full_trace,
+            } => {
+                if let Some(text) = self.outline.format_turn_markdown(turn_idx, full_trace) {
+                    let kind = if full_trace { "Full" } else { "Q&A" };
+                    intents.push(BridgeIntent::CopyToClipboard {
+                        label: format!("Turn {} ({kind})", turn_idx + 1),
+                        text,
+                        format: CopyPayloadFormat::Markdown,
+                    });
+                }
+            }
+            OutlineModalAction::ReusePrompt(text) => {
+                if let Some(mut modal) = self.outline_modal.take()
+                    && let Some(bm) = modal.take_bookmark()
+                {
+                    self.transcript_view.restore_bookmark(bm);
+                }
+                self.composer.set_text(&text);
+            }
+            OutlineModalAction::RewindCheckpoint(turn_number) => {
+                self.outline_modal = None;
+                intents.push(BridgeIntent::RewindToTurn(turn_number));
+            }
+        }
+    }
+
+    fn handle_toc_rail_action(&mut self, action: TocRailAction, intents: &mut Vec<BridgeIntent>) {
+        match action {
+            TocRailAction::None | TocRailAction::Close | TocRailAction::Unfocus => {}
+            TocRailAction::JumpToCell(cell_idx) => {
+                self.jump_to_cell_with_highlight(cell_idx);
+            }
+            TocRailAction::CopyStage {
+                turn_idx,
+                stage_idx,
+            } => {
+                if let Some(turn) = self.outline.turn(turn_idx)
+                    && let Some(stage) = turn.stages.get(stage_idx)
+                    && let Some((label, text, is_md)) = stage.copy_payload(turn.turn_number)
+                {
+                    intents.push(BridgeIntent::CopyToClipboard {
+                        label,
+                        text,
+                        format: if is_md {
+                            CopyPayloadFormat::Markdown
+                        } else {
+                            CopyPayloadFormat::PlainText
+                        },
+                    });
+                }
+            }
+            TocRailAction::CopyTurn {
+                turn_idx,
+                full_trace,
+            } => {
+                if let Some(text) = self.outline.format_turn_markdown(turn_idx, full_trace) {
+                    let kind = if full_trace { "Full" } else { "Q&A" };
+                    intents.push(BridgeIntent::CopyToClipboard {
+                        label: format!("Turn {} ({kind})", turn_idx + 1),
+                        text,
+                        format: CopyPayloadFormat::Markdown,
+                    });
+                }
+            }
+        }
+    }
+
+    fn advance_search_steps(&mut self) {
+        if !self.owned_screen || !self.transcript_view.is_search_active() {
+            return;
+        }
+        for _ in 0..16 {
+            if !self.transcript_view.advance_search(&self.history) {
+                break;
+            }
+        }
+    }
+
     fn ensure_status_indicator(&mut self, header: &str) {
         if self.status_indicator.is_none() {
             self.status_timer.reset(std::time::Duration::ZERO);
@@ -1562,20 +2601,26 @@ impl RemoteSessionWidget {
     }
 
     fn flush_active_stream(&mut self) {
+        let accumulated = std::mem::take(&mut self.active_response_markdown);
         if let Some(mut sc) = self.stream_controller.take() {
             let (cell, source) = sc.finalize();
-            if let Some(src) = source {
-                self.last_assistant_markdown = Some(src.clone());
-                if cell.is_none() && !src.trim().is_empty() {
-                    let cwd = PathBuf::from(&self.telemetry.workspace);
-                    let md_cell =
-                        AgentMarkdownCell::new_with_inline_visualizations(src, &cwd, None);
-                    self.commit_cell(Box::new(md_cell));
-                    return;
-                }
-            }
+            let final_md = source.filter(|s| !s.is_empty()).unwrap_or(accumulated);
             if let Some(cell) = cell {
-                self.commit_cell(cell);
+                let idx = self.commit_cell(cell);
+                self.outline.record_response_cell(idx, &final_md);
+            } else if !final_md.trim().is_empty() {
+                let cwd = PathBuf::from(&self.telemetry.workspace);
+                let md_cell =
+                    AgentMarkdownCell::new_with_inline_visualizations(final_md.clone(), &cwd, None);
+                let idx = self.commit_cell(Box::new(md_cell));
+                self.outline.record_response_cell(idx, &final_md);
+            }
+            self.outline
+                .finish_response_stage((!final_md.is_empty()).then_some(final_md.as_str()));
+            if let Some((_, merged)) = self.outline.latest_response_markdown() {
+                self.last_assistant_markdown = Some(merged);
+            } else if !final_md.is_empty() {
+                self.last_assistant_markdown = Some(final_md);
             }
         }
     }
@@ -1583,7 +2628,8 @@ impl RemoteSessionWidget {
     fn flush_active_thought(&mut self) {
         if !self.active_thought.trim().is_empty() {
             let thought = std::mem::take(&mut self.active_thought);
-            self.commit_cell(event_translator::build_thought_cell(&thought));
+            let idx = self.commit_cell(event_translator::build_thought_cell(&thought));
+            self.outline.record_thought(idx, &thought);
         } else {
             self.active_thought.clear();
         }
@@ -1591,11 +2637,13 @@ impl RemoteSessionWidget {
 
     fn flush_active_exec(&mut self) {
         if let Some(exec) = self.active_exec_cell.take() {
-            self.commit_cell(Box::new(exec));
+            let idx = self.history.len();
+            self.outline.record_exec_cell(idx, &exec);
+            let _ = self.commit_cell(Box::new(exec));
         }
     }
 
-    fn commit_cell(&mut self, cell: Box<dyn HistoryCell>) {
+    fn commit_cell(&mut self, cell: Box<dyn HistoryCell>) -> usize {
         let arc: Arc<dyn HistoryCell> = Arc::from(cell);
         let lines = arc.display_lines(self.viewport_width);
         if !lines.is_empty() {
@@ -1607,7 +2655,9 @@ impl RemoteSessionWidget {
         if let Some(Overlay::Transcript(t)) = &mut self.overlay {
             t.push_cell(Arc::clone(&arc));
         }
+        let idx = self.history.len();
         self.history.push(arc);
+        idx
     }
 
     fn sync_transcript_live_tail(&mut self, width: u16) {
@@ -1691,7 +2741,10 @@ impl RemoteSessionWidget {
             self.composer.desired_height(width)
         };
         let footer_h = 1u16;
-        let modal_floor = if self.sessions_modal.is_some() || self.secret_modal.is_some() {
+        let modal_floor = if self.sessions_modal.is_some()
+            || self.secret_modal.is_some()
+            || self.outline_modal.is_some()
+        {
             16
         } else {
             0
@@ -1719,10 +2772,66 @@ impl RemoteSessionWidget {
         self.render_inline_viewport(area, buf)
     }
 
+    fn sync_outline_telemetry(&mut self) {
+        let total_turns = self.outline.turn_count();
+        let active_loc = self.active_outline_location();
+
+        // Update bottom statusline turn indicator when multiple turns exist or scrolled
+        self.telemetry.turn_indicator = if total_turns > 1 {
+            active_loc.map(|(t, _)| format!("Turn {}/{total_turns}", t + 1))
+        } else {
+            None
+        };
+        self.telemetry.fold_indicator = self.fold_turn_details;
+
+        // Update sticky prompt header badge (e.g. `[3/5 · Diff]`)
+        let badge = if total_turns > 0 {
+            let top_loc = self
+                .transcript_view
+                .top_visible_cell_index()
+                .and_then(|idx| self.outline.locate(idx))
+                .or(active_loc);
+            top_loc.map(|(t_idx, s_idx)| {
+                let turn_no = t_idx + 1;
+                let stage_suffix = s_idx
+                    .and_then(|s| self.outline.turn(t_idx)?.stages.get(s))
+                    .filter(|st| st.kind != crate::outline::StageKind::Prompt)
+                    .map(|st| format!(" · {}", st.kind.short_name()))
+                    .unwrap_or_default();
+                format!("[{turn_no}/{total_turns}{stage_suffix}]")
+            })
+        } else {
+            None
+        };
+        self.transcript_view.set_prompt_header_badge(badge);
+    }
+
     fn render_owned_screen(&mut self, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
+        if self.fold_turn_details {
+            let active_exec = self
+                .active_exec_cell
+                .as_ref()
+                .map(|c| c as &dyn HistoryCell);
+            self.transcript_view
+                .sync_turn_details(&self.history, true, active_exec);
+        }
+        self.advance_search_steps();
+        self.sync_outline_telemetry();
+
         let total_h = area.height;
         let statusline_h = u16::from(total_h >= 1);
         let mut remaining = total_h.saturating_sub(statusline_h);
+
+        // Contextual mode footer (CopyMode / SelectMode / Search / active selection)
+        let mode_footer = self
+            .transcript_view
+            .footer_with_navigation(area.width, MotionMode::Reduced, "Esc latest")
+            .filter(|f| f.is_interactive);
+        let mode_footer_h = mode_footer
+            .as_ref()
+            .map(|f| (f.text.lines.len() as u16).clamp(1, 2).min(remaining))
+            .unwrap_or(0);
+        remaining = remaining.saturating_sub(mode_footer_h);
 
         // Fixed bottom pane: ListSelectionView / ApprovalView / RemoteComposer
         let max_bottom = remaining.saturating_sub(2).max(1);
@@ -1763,13 +2872,33 @@ impl RemoteSessionWidget {
 
         let mut y = area.y;
 
-        // 1. Scrollable Codex TranscriptView (history + live streaming tail + active ExecCell)
+        // 1. Scrollable Codex TranscriptView (+ optional right-side TOC rail on wide terminals)
         if transcript_h > 0 {
-            let transcript_area = Rect::new(area.x, y, area.width, transcript_h);
+            let rail_w = if self.toc_rail.open {
+                rail_width_for_terminal(area.width)
+            } else {
+                None
+            };
+            let transcript_w = match rail_w {
+                Some(rw) => area.width.saturating_sub(rw).max(20),
+                None => area.width,
+            };
+            let transcript_area = Rect::new(area.x, y, transcript_w, transcript_h);
             self.sync_transcript_live_tail(transcript_area.width);
             self.transcript_view
                 .render(transcript_area, buf, &self.history);
+
+            if let Some(rw) = rail_w {
+                let rail_area = Rect::new(area.x + transcript_w, y, rw, transcript_h);
+                let active_loc = self.active_outline_location();
+                self.toc_rail
+                    .render(rail_area, buf, &self.outline, active_loc);
+            } else {
+                self.toc_rail.clear_area();
+            }
             y = y.saturating_add(transcript_h);
+        } else {
+            self.toc_rail.clear_area();
         }
 
         // 2. Composer gap: "Copied N chars" toast + "↓ Back to bottom" pill
@@ -1819,6 +2948,25 @@ impl RemoteSessionWidget {
             y = y.saturating_add(1);
         }
 
+        // 5b. Contextual interactive mode footer (CopyMode / SelectMode / Search)
+        let mut mode_cursor = None;
+        if mode_footer_h > 0
+            && let Some(footer) = mode_footer
+        {
+            let footer_area = Rect::new(area.x, y, area.width, mode_footer_h);
+            Paragraph::new(footer.text).render(footer_area, buf);
+            if let Some(col) = footer.cursor_column {
+                mode_cursor = Some((
+                    footer_area
+                        .x
+                        .saturating_add(col)
+                        .min(footer_area.right().saturating_sub(1)),
+                    footer_area.y,
+                ));
+            }
+            y = y.saturating_add(mode_footer_h);
+        }
+
         // 6. Active bottom pane (ListSelectionView / ApprovalView / RemoteComposer)
         let mut cursor = None;
         if bottom_h > 0 {
@@ -1833,6 +2981,9 @@ impl RemoteSessionWidget {
             }
             y = y.saturating_add(bottom_h);
         }
+        if mode_cursor.is_some() {
+            cursor = mode_cursor;
+        }
 
         // 7. 1-line live telemetry statusline
         if statusline_h > 0 && y < area.bottom() {
@@ -1841,7 +2992,12 @@ impl RemoteSessionWidget {
                 .render(Rect::new(area.x, y, area.width, 1), buf);
         }
 
-        // 8. Centered modals (sessions switcher / Model B keyring modal)
+        // 8. Centered modals (outline / sessions switcher / Model B keyring modal)
+        if let Some(modal) = &self.outline_modal {
+            let active_loc = self.active_outline_location();
+            modal.render(area, buf, &self.outline, active_loc);
+            cursor = None;
+        }
         if let Some(modal) = &self.sessions_modal {
             modal.render(area, buf);
             cursor = None;
@@ -1969,7 +3125,12 @@ impl RemoteSessionWidget {
                 .render(Rect::new(area.x, y, area.width, 1), buf);
         }
 
-        // 8. Centered modals (sessions switcher / Model B keyring modal)
+        // 8. Centered modals (outline / sessions switcher / Model B keyring modal)
+        if let Some(modal) = &self.outline_modal {
+            let active_loc = self.active_outline_location();
+            modal.render(area, buf, &self.outline, active_loc);
+            cursor = None;
+        }
         if let Some(modal) = &self.sessions_modal {
             modal.render(area, buf);
             cursor = None;

@@ -453,8 +453,9 @@ impl TranscriptView {
         let height = self.area.height + u16::from(self.prompt_header_target.is_some());
         let width = self.area.width;
         let detailed = self.detailed;
-        let has_header =
-            |index| height >= 4 && prompt_header::line(cells, index, width, detailed).is_some();
+        let has_header = |index| {
+            height >= 4 && prompt_header::line(cells, index, width, detailed, None).is_some()
+        };
         let painted_start = self
             .visible
             .first()

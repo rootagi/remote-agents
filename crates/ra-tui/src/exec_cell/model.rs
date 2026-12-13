@@ -56,6 +56,14 @@ impl CommandOutput {
         }
     }
 
+    /// Plain copyable text of the command output (finalized or live preview).
+    pub(crate) fn aggregated_text(&self) -> String {
+        match self.live_output.as_ref() {
+            Some(output) => output.lines().collect::<Vec<_>>().join("\n"),
+            None => self.aggregated_output.clone(),
+        }
+    }
+
     /// Returns the total number of logical lines and the number retained for rendering.
     pub(super) fn line_counts(&self) -> (usize, usize) {
         match self.live_output.as_ref() {
