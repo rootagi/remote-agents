@@ -566,8 +566,6 @@ impl MeshRouter {
                         env: Vec::new(),
                         cols: 120,
                         rows: 40,
-                        workspace: Some(workspace.clone()),
-                        additional_directories: Vec::new(),
                     })
                     .await
                     .map_err(|e| e.to_string())?

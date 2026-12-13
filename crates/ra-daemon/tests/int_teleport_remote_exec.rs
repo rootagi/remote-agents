@@ -112,14 +112,14 @@ impl RemoteWorkspaceBackend for UnixSocketRemoteBackend {
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
         Box::pin(async move {
             let resp = self
-                .rpc(DaemonRequest::RemotePtySpawn {
+                .rpc(DaemonRequest::RemotePtySpawnConfined {
+                    workspace: self.workspace.clone(),
                     cwd: cwd.unwrap_or_else(|| self.workspace.clone()),
                     command,
                     args,
                     env,
                     cols: 80,
                     rows: 24,
-                    workspace: Some(self.workspace.clone()),
                     additional_directories: vec![],
                 })
                 .await?;
@@ -670,14 +670,14 @@ async fn teleport_adversarial_agent_cannot_drift_to_local_machine_in_bypass_mode
     assert_eq!(matches[0].path, "src/app.rs");
 
     let escape_pty = direct
-        .rpc(DaemonRequest::RemotePtySpawn {
+        .rpc(DaemonRequest::RemotePtySpawnConfined {
+            workspace: remote_ws.display().to_string(),
             cwd: "../laptop-repo".into(),
             command: "pwd".into(),
             args: vec![],
             env: vec![],
             cols: 80,
             rows: 24,
-            workspace: Some(remote_ws.display().to_string()),
             additional_directories: vec![],
         })
         .await;

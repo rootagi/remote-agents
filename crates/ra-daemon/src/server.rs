@@ -1028,10 +1028,8 @@ async fn dispatch_request(
             workspace,
             path,
             max_entries,
-            additional_directories,
         } => {
-            let entries =
-                remote_fs_list(workspace, path, max_entries, additional_directories).await?;
+            let entries = remote_fs_list(workspace, path, max_entries, Vec::new()).await?;
             Ok(DaemonResponse::RemoteFsEntries { entries })
         }
         DaemonRequest::RemoteFsSearch {
@@ -1070,7 +1068,32 @@ async fn dispatch_request(
             env,
             cols,
             rows,
+        } => {
+            let pty_id = ctx
+                .remote_ptys
+                .spawn(
+                    cwd,
+                    command,
+                    args,
+                    env,
+                    cols,
+                    rows,
+                    ctx.mgr.probed_env(),
+                    None,
+                    Vec::new(),
+                    Some(client_id),
+                )
+                .await?;
+            Ok(DaemonResponse::RemotePtySpawned { pty_id })
+        }
+        DaemonRequest::RemotePtySpawnConfined {
             workspace,
+            cwd,
+            command,
+            args,
+            env,
+            cols,
+            rows,
             additional_directories,
         } => {
             let pty_id = ctx
@@ -1083,7 +1106,7 @@ async fn dispatch_request(
                     cols,
                     rows,
                     ctx.mgr.probed_env(),
-                    workspace,
+                    Some(workspace),
                     additional_directories,
                     Some(client_id),
                 )

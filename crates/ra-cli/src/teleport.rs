@@ -348,14 +348,14 @@ impl RemoteWorkspaceBackend for DaemonRemoteWorkspaceBackend {
             self.telemetry.acp_calls.fetch_add(1, Ordering::Relaxed);
             let resp = self
                 .client
-                .request(DaemonRequest::RemotePtySpawn {
+                .request(DaemonRequest::RemotePtySpawnConfined {
+                    workspace,
                     cwd: effective_cwd,
                     command,
                     args,
                     env: filtered_env,
                     cols: 120,
                     rows: 40,
-                    workspace: Some(workspace),
                     additional_directories: self.additional_directories.clone(),
                 })
                 .await
@@ -805,7 +805,6 @@ pub async fn run_teleport_session(
             workspace: effective_cwd.clone(),
             path: ".".to_string(),
             max_entries: 40,
-            additional_directories: merged_additional_dirs.clone(),
         })
         .await
     {
@@ -1939,7 +1938,6 @@ async fn dispatch_mcp_tool(
                     workspace,
                     path: mapped_path,
                     max_entries,
-                    additional_directories: ctx.additional_directories.clone(),
                 })
                 .await
                 .map_err(|e| McpToolError::Runtime(e.to_string()))?;
@@ -2050,14 +2048,14 @@ async fn dispatch_mcp_tool(
                 .or(Some(60_000));
             let DaemonResponse::RemotePtySpawned { pty_id } = ctx
                 .client
-                .request(DaemonRequest::RemotePtySpawn {
+                .request(DaemonRequest::RemotePtySpawnConfined {
+                    workspace,
                     cwd,
                     command,
                     args: cmd_args,
                     env: Vec::new(),
                     cols: 120,
                     rows: 40,
-                    workspace: Some(workspace),
                     additional_directories: ctx.additional_directories.clone(),
                 })
                 .await

@@ -543,8 +543,6 @@ async fn run_remote_verify(
             env: Vec::new(),
             cols: 120,
             rows: 40,
-            workspace: Some(worktree_path.to_string()),
-            additional_directories: Vec::new(),
         })
         .await?
     else {
