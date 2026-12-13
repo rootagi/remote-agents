@@ -111,11 +111,12 @@ fn seed_multi_turn_session(widget: &mut RemoteSessionWidget) {
         checkpoint: CheckpointSummary {
             turn_number: 1,
             commit_sha: "abcdef1234567890".into(),
+            timestamp_ms: 1_700_000_000_000,
             prompt_preview: "Fix teleport remote isolation".into(),
-            created_at_ms: 1_700_000_000_000,
             files_changed: 1,
             added: 1,
             removed: 1,
+            seq_anchor: 8,
         },
     });
     push(NormalizedSessionEvent::TurnCompleted {
