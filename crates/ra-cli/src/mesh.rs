@@ -843,9 +843,6 @@ pub async fn run_mesh_session(cfg: &AppConfig, params: MeshRunParams) -> anyhow:
         native_codex: false,
         remote_backend: Some(backend),
         mcp_servers,
-        clear_inherited_env: false,
-        initial_prompt_preamble: None,
-        teleport_tool_policy: ra_acp::TeleportToolPolicy::Disabled,
     };
 
     let mount_labels: Vec<String> = params

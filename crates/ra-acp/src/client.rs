@@ -300,6 +300,14 @@ pub fn evaluate_teleport_tool_policy(
     TeleportPermissionVerdict::Allow
 }
 
+/// Additional teleport-mode isolation and context options passed to `AcpAgentHandle::spawn_and_start_with_options`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpTeleportOptions {
+    pub clear_inherited_env: bool,
+    pub initial_prompt_preamble: Option<String>,
+    pub teleport_tool_policy: TeleportToolPolicy,
+}
+
 #[derive(Clone)]
 pub struct AcpLaunchSpec {
     pub agent_id: String,
@@ -315,9 +323,6 @@ pub struct AcpLaunchSpec {
     pub native_codex: bool,
     pub remote_backend: Option<Arc<dyn RemoteWorkspaceBackend>>,
     pub mcp_servers: Vec<McpStdioServerSpec>,
-    pub clear_inherited_env: bool,
-    pub initial_prompt_preamble: Option<String>,
-    pub teleport_tool_policy: TeleportToolPolicy,
 }
 
 impl std::fmt::Debug for AcpLaunchSpec {
@@ -337,12 +342,6 @@ impl std::fmt::Debug for AcpLaunchSpec {
             .field("native_codex", &self.native_codex)
             .field("has_remote_backend", &self.remote_backend.is_some())
             .field("mcp_servers", &self.mcp_servers)
-            .field("clear_inherited_env", &self.clear_inherited_env)
-            .field(
-                "has_initial_prompt_preamble",
-                &self.initial_prompt_preamble.is_some(),
-            )
-            .field("teleport_tool_policy", &self.teleport_tool_policy)
             .finish()
     }
 }
@@ -392,6 +391,15 @@ impl AcpAgentHandle {
         spec: AcpLaunchSpec,
         event_tx: mpsc::UnboundedSender<NormalizedSessionEvent>,
     ) -> Result<Self, AcpError> {
+        Self::spawn_and_start_with_options(spec, AcpTeleportOptions::default(), event_tx).await
+    }
+
+    /// Spawn the ACP agent subprocess with explicit teleport isolation & preamble options.
+    pub async fn spawn_and_start_with_options(
+        spec: AcpLaunchSpec,
+        options: AcpTeleportOptions,
+        event_tx: mpsc::UnboundedSender<NormalizedSessionEvent>,
+    ) -> Result<Self, AcpError> {
         if spec.native_codex {
             #[cfg(feature = "native-codex")]
             return crate::codex_native::spawn_codex_native(spec, event_tx).await;
@@ -402,17 +410,17 @@ impl AcpAgentHandle {
         }
 
         match spec.protocol_preference {
-            AcpProtocolPreference::V1 => spawn_with_v1(spec, event_tx).await,
-            AcpProtocolPreference::V2 => spawn_with_v2(spec, event_tx).await,
+            AcpProtocolPreference::V1 => spawn_with_v1(spec, options, event_tx).await,
+            AcpProtocolPreference::V2 => spawn_with_v2(spec, options, event_tx).await,
             AcpProtocolPreference::Auto => {
                 if spec.remote_backend.is_some() {
-                    return spawn_with_v1(spec, event_tx).await;
+                    return spawn_with_v1(spec, options, event_tx).await;
                 }
-                match spawn_with_v2(spec.clone(), event_tx.clone()).await {
+                match spawn_with_v2(spec.clone(), options.clone(), event_tx.clone()).await {
                     Ok(handle) => Ok(handle),
                     Err(AcpError::ProtocolMismatch(reason)) => {
                         debug!(%reason, "agent requires ACP v1; falling back from v2 probe");
-                        spawn_with_v1(spec, event_tx).await
+                        spawn_with_v1(spec, options, event_tx).await
                     }
                     Err(err) => Err(err),
                 }
@@ -667,9 +675,10 @@ fn build_v2_set_provider(ep: &AcpProviderEndpoint) -> v2::schema::SetProviderReq
 
 async fn spawn_with_v1(
     spec: AcpLaunchSpec,
+    options: AcpTeleportOptions,
     event_tx: mpsc::UnboundedSender<NormalizedSessionEvent>,
 ) -> Result<AcpAgentHandle, AcpError> {
-    let mut child = spawn_agent_process(&spec)?;
+    let mut child = spawn_agent_process_with_env(&spec, options.clear_inherited_env)?;
     let pgid = child.id().map(|pid| pid as i32);
     let (stdin, stdout, stderr_ring) = take_child_io(&mut child, &spec.command)?;
 
@@ -698,8 +707,8 @@ async fn spawn_with_v1(
     let permission_mode = spec.permission_mode;
     let remote_backend = spec.remote_backend.clone();
     let mcp_servers = spec.mcp_servers.clone();
-    let teleport_policy = spec.teleport_tool_policy.clone();
-    let mut initial_preamble = spec.initial_prompt_preamble.clone();
+    let teleport_policy = options.teleport_tool_policy;
+    let mut initial_preamble = options.initial_prompt_preamble;
     let blocked_local_tools = Arc::new(AtomicU64::new(0));
     let blocked_for_req = Arc::clone(&blocked_local_tools);
     let initialized = Arc::new(AtomicBool::new(false));
@@ -1213,6 +1222,7 @@ async fn spawn_with_v1(
 
 async fn spawn_with_v2(
     spec: AcpLaunchSpec,
+    options: AcpTeleportOptions,
     event_tx: mpsc::UnboundedSender<NormalizedSessionEvent>,
 ) -> Result<AcpAgentHandle, AcpError> {
     if spec.remote_backend.is_some() {
@@ -1220,7 +1230,7 @@ async fn spawn_with_v2(
             "ACP v2 does not support teleport remote_backend; use ACP v1".into(),
         ));
     }
-    let mut child = spawn_agent_process(&spec)?;
+    let mut child = spawn_agent_process_with_env(&spec, options.clear_inherited_env)?;
     let pgid = child.id().map(|pid| pid as i32);
     let (stdin, stdout, stderr_ring) = take_child_io(&mut child, &spec.command)?;
 
@@ -1250,8 +1260,8 @@ async fn spawn_with_v2(
     let broker_providers = spec.broker_providers.clone();
     let permission_mode = spec.permission_mode;
     let mcp_servers = spec.mcp_servers.clone();
-    let teleport_policy = spec.teleport_tool_policy.clone();
-    let mut initial_preamble = spec.initial_prompt_preamble.clone();
+    let teleport_policy = options.teleport_tool_policy;
+    let mut initial_preamble = options.initial_prompt_preamble;
     let blocked_local_tools = Arc::new(AtomicU64::new(0));
     let blocked_for_req = Arc::clone(&blocked_local_tools);
     let initialized = Arc::new(AtomicBool::new(false));
@@ -1727,9 +1737,6 @@ async fn probe_v1(
         native_codex: false,
         remote_backend: None,
         mcp_servers: Vec::new(),
-        clear_inherited_env: false,
-        initial_prompt_preamble: None,
-        teleport_tool_policy: TeleportToolPolicy::Disabled,
     };
     let mut child = spawn_agent_process(&spec)?;
     let stdin = child.stdin.take().ok_or(AcpError::ChannelClosed)?;
@@ -1785,9 +1792,6 @@ async fn probe_v2(
         native_codex: false,
         remote_backend: None,
         mcp_servers: Vec::new(),
-        clear_inherited_env: false,
-        initial_prompt_preamble: None,
-        teleport_tool_policy: TeleportToolPolicy::Disabled,
     };
     let mut child = spawn_agent_process(&spec)?;
     let stdin = child.stdin.take().ok_or(AcpError::ChannelClosed)?;
@@ -1926,19 +1930,26 @@ pub(crate) async fn emit_exit_event(
 }
 
 pub(crate) fn spawn_agent_process(spec: &AcpLaunchSpec) -> Result<Child, AcpError> {
+    spawn_agent_process_with_env(spec, false)
+}
+
+pub(crate) fn spawn_agent_process_with_env(
+    spec: &AcpLaunchSpec,
+    clear_inherited_env: bool,
+) -> Result<Child, AcpError> {
     let mut cmd = Command::new(&spec.command);
     cmd.args(&spec.args);
     cmd.current_dir(&spec.cwd);
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    if spec.clear_inherited_env {
+    if clear_inherited_env {
         cmd.env_clear();
     }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
-    if spec.clear_inherited_env {
+    if clear_inherited_env {
         cmd.env("PWD", &spec.cwd);
         cmd.env_remove("OLDPWD");
     }
@@ -2150,9 +2161,6 @@ mod tests {
             native_codex: false,
             remote_backend: Some(Arc::new(DummyBackend)),
             mcp_servers: vec![],
-            clear_inherited_env: false,
-            initial_prompt_preamble: None,
-            teleport_tool_policy: TeleportToolPolicy::Disabled,
         };
         let (tx, _rx) = mpsc::unbounded_channel();
         let err = AcpAgentHandle::spawn_and_start(spec, tx)
@@ -2194,11 +2202,8 @@ mod tests {
             native_codex: false,
             remote_backend: None,
             mcp_servers: vec![],
-            clear_inherited_env: true,
-            initial_prompt_preamble: None,
-            teleport_tool_policy: TeleportToolPolicy::Disabled,
         };
-        let mut child = spawn_agent_process(&spec).unwrap();
+        let mut child = spawn_agent_process_with_env(&spec, true).unwrap();
         let mut out = String::new();
         child
             .stdout
@@ -2277,6 +2282,8 @@ for line in sys.stdin:
             native_codex: false,
             remote_backend: Some(Arc::new(DummyBackend)),
             mcp_servers: vec![],
+        };
+        let options = AcpTeleportOptions {
             clear_inherited_env: false,
             initial_prompt_preamble: Some("[TELEPORT PREAMBLE]".into()),
             teleport_tool_policy: TeleportToolPolicy::BlockLocalTools {
@@ -2287,7 +2294,9 @@ for line in sys.stdin:
             },
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = AcpAgentHandle::spawn_and_start(spec, tx).await.unwrap();
+        let handle = AcpAgentHandle::spawn_and_start_with_options(spec, options, tx)
+            .await
+            .unwrap();
 
         let _ = handle.send_prompt("turn-one".into()).await.unwrap();
         let mut msg1 = String::new();

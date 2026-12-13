@@ -7,9 +7,9 @@ pub mod normalize;
 pub use capabilities::{summarize_v1_capabilities, summarize_v2_capabilities};
 pub use client::{
     AcpAgentHandle, AcpError, AcpLaunchSpec, AcpPromptAttachment, AcpProviderEndpoint,
-    McpStdioServerSpec, RemoteTerminalExit, RemoteTerminalOutput, RemoteWorkspaceBackend,
-    TeleportPermissionVerdict, TeleportToolPolicy, evaluate_teleport_tool_policy,
-    probe_agent_capabilities,
+    AcpTeleportOptions, McpStdioServerSpec, RemoteTerminalExit, RemoteTerminalOutput,
+    RemoteWorkspaceBackend, TeleportPermissionVerdict, TeleportToolPolicy,
+    evaluate_teleport_tool_policy, probe_agent_capabilities,
 };
 #[cfg(feature = "native-codex")]
 pub use codex_native::spawn_codex_native;

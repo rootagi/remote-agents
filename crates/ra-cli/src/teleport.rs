@@ -4,8 +4,8 @@ use crate::ui::render_event;
 use anyhow::Context;
 use base64::Engine as _;
 use ra_acp::{
-    AcpAgentHandle, AcpLaunchSpec, AcpPromptAttachment, McpStdioServerSpec, RemoteTerminalExit,
-    RemoteTerminalOutput, RemoteWorkspaceBackend, TeleportToolPolicy,
+    AcpAgentHandle, AcpLaunchSpec, AcpPromptAttachment, AcpTeleportOptions, McpStdioServerSpec,
+    RemoteTerminalExit, RemoteTerminalOutput, RemoteWorkspaceBackend, TeleportToolPolicy,
 };
 use ra_config::{AgentCatalogEntry, AppConfig, TeleportShadowConfigKind, TeleportSupportLevel};
 use ra_proto::{
@@ -920,6 +920,8 @@ pub async fn run_teleport_session(
         native_codex: false,
         remote_backend: Some(backend),
         mcp_servers,
+    };
+    let teleport_options = AcpTeleportOptions {
         clear_inherited_env: true,
         initial_prompt_preamble: Some(turn1_preamble),
         teleport_tool_policy: tool_policy,
@@ -933,7 +935,7 @@ pub async fn run_teleport_session(
     }
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<NormalizedSessionEvent>();
-    let handle = AcpAgentHandle::spawn_and_start(spec, ev_tx)
+    let handle = AcpAgentHandle::spawn_and_start_with_options(spec, teleport_options, ev_tx)
         .await
         .with_context(|| {
             format!(

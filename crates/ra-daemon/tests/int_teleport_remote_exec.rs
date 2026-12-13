@@ -1,5 +1,5 @@
 use ra_acp::{
-    AcpAgentHandle, AcpLaunchSpec, RemoteTerminalExit, RemoteTerminalOutput,
+    AcpAgentHandle, AcpLaunchSpec, AcpTeleportOptions, RemoteTerminalExit, RemoteTerminalOutput,
     RemoteWorkspaceBackend, TeleportToolPolicy,
 };
 use ra_daemon::server::{DaemonServerConfig, run_daemon_server_with_config};
@@ -349,9 +349,6 @@ async fn teleport_local_acp_agent_executes_fs_and_terminal_remotely_over_mux_v3(
         native_codex: false,
         remote_backend: Some(backend),
         mcp_servers: vec![],
-        clear_inherited_env: false,
-        initial_prompt_preamble: None,
-        teleport_tool_policy: ra_acp::TeleportToolPolicy::Disabled,
     };
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
@@ -580,6 +577,8 @@ async fn teleport_adversarial_agent_cannot_drift_to_local_machine_in_bypass_mode
         native_codex: false,
         remote_backend: Some(backend),
         mcp_servers: vec![],
+    };
+    let options = AcpTeleportOptions {
         clear_inherited_env: true,
         initial_prompt_preamble: Some(format!(
             "[TELEPORT REMOTE ENVIRONMENT]\nRemote Workspace: {}",
@@ -594,7 +593,7 @@ async fn teleport_adversarial_agent_cannot_drift_to_local_machine_in_bypass_mode
     };
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let handle = AcpAgentHandle::spawn_and_start(spec, ev_tx)
+    let handle = AcpAgentHandle::spawn_and_start_with_options(spec, options, ev_tx)
         .await
         .expect("spawn adversarial teleport agent");
 
