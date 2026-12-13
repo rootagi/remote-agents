@@ -269,10 +269,13 @@ pub enum Commands {
     /// Internal stdio MCP server bridging `--teleport` local agents to remote-agentsd over Mux v3
     #[command(hide = true)]
     InternalMcpBridge {
+        /// Local IPC endpoint served by the parent `--teleport` process (reuses parent Mux v3 connection).
         #[arg(long)]
-        host: String,
+        ipc: Option<String>,
         #[arg(long)]
-        workspace: String,
+        host: Option<String>,
+        #[arg(long)]
+        workspace: Option<String>,
     },
     /// Internal stdio MCP server (`ra-mesh`) bridging Multi-Host Mesh agents across local + SSH mounts
     #[command(hide = true)]

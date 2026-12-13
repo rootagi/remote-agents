@@ -21,6 +21,52 @@ impl std::fmt::Display for IntegrationKind {
     }
 }
 
+/// Honest compatibility rating for running an agent in `--teleport` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeleportSupportLevel {
+    /// Local built-in tools can be suppressed cleanly and MCP/ACP routes all workspace operations remotely.
+    Full,
+    /// Works via MCP + ACP + permission guardrails, though some local tools may remain visible to the agent.
+    #[default]
+    BestEffort,
+    /// Agent's built-in local shell/patch tools cannot be cleanly disabled; emit a warning recommending `--auth-mode=local-identity`.
+    WarnRecommendLocalIdentity,
+}
+
+/// Optional per-agent tool-restriction config seeded into the local teleport shadow directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeleportShadowConfigKind {
+    #[default]
+    None,
+    /// Seeds `.claude/settings.local.json` denying local Bash/Read/Edit/Write/Glob/Grep and allowing `mcp__remote-workspace__*`.
+    ClaudeLocalSettings,
+    /// Seeds `opencode.json` disabling local built-in file/shell tools.
+    OpenCodeConfig,
+    /// Seeds `.gemini/settings.json` excluding conflicting built-in local tools.
+    GeminiSettings,
+}
+
+/// Teleport-specific launch and guardrail profile for an ACP agent.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TeleportAgentProfile {
+    #[serde(default)]
+    pub support: TeleportSupportLevel,
+    /// True if the agent genuinely delegates non-MCP fs/terminal permission prompts through ACP client callbacks.
+    #[serde(default)]
+    pub delegates_acp_fs_terminal: bool,
+    /// Extra CLI arguments appended only in `--teleport` mode.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    /// Agent-specific local tool-restriction config file seeded inside the shadow directory.
+    #[serde(default)]
+    pub shadow_config: TeleportShadowConfigKind,
+    /// Optional human-readable advisory shown at teleport startup.
+    #[serde(default)]
+    pub advisory_note: Option<String>,
+}
+
 /// Built-in or user-configured ACP agent profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCatalogEntry {
@@ -37,6 +83,9 @@ pub struct AgentCatalogEntry {
     /// True when the agent can run without prior sign-in (e.g. OpenCode free/local models).
     #[serde(default)]
     pub login_optional: bool,
+    /// Teleport-mode tool isolation and compatibility profile.
+    #[serde(default)]
+    pub teleport: TeleportAgentProfile,
 }
 
 /// ACP Registry manifest root (`https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json`).
@@ -114,6 +163,15 @@ pub fn builtin_agents() -> Vec<AgentCatalogEntry> {
             auth_hint: "Run `agy acp --login` on the host, or configure GEMINI_API_KEY + modelProvider=gemini".into(),
             notes: "Native ACP v1 via `agy acp --stdio` (or `agy_acp_server.par`)".into(),
             login_optional: false,
+            teleport: TeleportAgentProfile {
+                support: TeleportSupportLevel::BestEffort,
+                delegates_acp_fs_terminal: true,
+                extra_args: Vec::new(),
+                shadow_config: TeleportShadowConfigKind::None,
+                advisory_note: Some(
+                    "Antigravity relies on ACP delegation + `remote-workspace` MCP under --teleport; use `--auth-mode=local-identity` when remote installation is permitted.".into(),
+                ),
+            },
         },
         AgentCatalogEntry {
             id: "claude".into(),
@@ -131,6 +189,13 @@ pub fn builtin_agents() -> Vec<AgentCatalogEntry> {
             auth_hint: "Run `claude auth login` or set CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY".into(),
             notes: "Official ACP v1/v2 adapter (@agentclientprotocol/claude-agent-acp)".into(),
             login_optional: false,
+            teleport: TeleportAgentProfile {
+                support: TeleportSupportLevel::Full,
+                delegates_acp_fs_terminal: false,
+                extra_args: Vec::new(),
+                shadow_config: TeleportShadowConfigKind::ClaudeLocalSettings,
+                advisory_note: None,
+            },
         },
         AgentCatalogEntry {
             id: "codex".into(),
@@ -149,6 +214,15 @@ pub fn builtin_agents() -> Vec<AgentCatalogEntry> {
             auth_hint: "Run `codex login --device-auth` or set OPENAI_API_KEY / CODEX_API_KEY".into(),
             notes: "Official ACP v1/v2 adapter over `codex app-server` (requires Node.js >=22)".into(),
             login_optional: false,
+            teleport: TeleportAgentProfile {
+                support: TeleportSupportLevel::WarnRecommendLocalIdentity,
+                delegates_acp_fs_terminal: false,
+                extra_args: Vec::new(),
+                shadow_config: TeleportShadowConfigKind::None,
+                advisory_note: Some(
+                    "Codex's built-in shell/apply_patch tools cannot be fully disabled in --teleport mode; prefer `--auth-mode=local-identity` (RAM-only credentials on the remote host) for full native remote execution.".into(),
+                ),
+            },
         },
         AgentCatalogEntry {
             id: "gemini".into(),
@@ -166,6 +240,13 @@ pub fn builtin_agents() -> Vec<AgentCatalogEntry> {
             auth_hint: "Authenticate with Google Cloud Code Assist / Vertex AI or GEMINI_API_KEY".into(),
             notes: "Native ACP v1 via `gemini --acp` (enterprise/paid API; Google AI Pro/Ultra users use `antigravity`)".into(),
             login_optional: false,
+            teleport: TeleportAgentProfile {
+                support: TeleportSupportLevel::Full,
+                delegates_acp_fs_terminal: false,
+                extra_args: Vec::new(),
+                shadow_config: TeleportShadowConfigKind::GeminiSettings,
+                advisory_note: None,
+            },
         },
         AgentCatalogEntry {
             id: "opencode".into(),
@@ -179,6 +260,13 @@ pub fn builtin_agents() -> Vec<AgentCatalogEntry> {
             auth_hint: "Configure provider API key or run `opencode auth login` on the host".into(),
             notes: "Native ACP standalone binary (`opencode acp`)".into(),
             login_optional: true,
+            teleport: TeleportAgentProfile {
+                support: TeleportSupportLevel::Full,
+                delegates_acp_fs_terminal: false,
+                extra_args: Vec::new(),
+                shadow_config: TeleportShadowConfigKind::OpenCodeConfig,
+                advisory_note: None,
+            },
         },
         AgentCatalogEntry {
             id: "goose".into(),
@@ -196,6 +284,15 @@ pub fn builtin_agents() -> Vec<AgentCatalogEntry> {
             auth_hint: "Run `goose configure` or export provider API keys on the host".into(),
             notes: "Native ACP standalone binary (`goose acp`)".into(),
             login_optional: false,
+            teleport: TeleportAgentProfile {
+                support: TeleportSupportLevel::BestEffort,
+                delegates_acp_fs_terminal: false,
+                extra_args: Vec::new(),
+                shadow_config: TeleportShadowConfigKind::None,
+                advisory_note: Some(
+                    "Goose's built-in `developer` extension runs locally unless disabled; local tool requests will be blocked by the teleport guard. Consider `--auth-mode=local-identity` if remote installation is permitted.".into(),
+                ),
+            },
         },
     ]
 }
@@ -247,6 +344,7 @@ pub fn resolve_agent(
                     auth_hint: "Configured custom ACP agent".into(),
                     notes: "User-defined agent in config.toml".into(),
                     login_optional: false,
+                    teleport: TeleportAgentProfile::default(),
                 });
             }
         }
@@ -301,5 +399,32 @@ mod tests {
             parsed[0].distribution.npx.as_ref().unwrap().package,
             "@agentclientprotocol/codex-acp@2.12.1"
         );
+    }
+
+    #[test]
+    fn builtin_agents_expose_teleport_profiles() {
+        let overrides = BTreeMap::new();
+        let claude = resolve_agent("claude", &overrides).unwrap();
+        assert_eq!(claude.teleport.support, TeleportSupportLevel::Full);
+        assert_eq!(
+            claude.teleport.shadow_config,
+            TeleportShadowConfigKind::ClaudeLocalSettings
+        );
+        let opencode = resolve_agent("opencode", &overrides).unwrap();
+        assert_eq!(
+            opencode.teleport.shadow_config,
+            TeleportShadowConfigKind::OpenCodeConfig
+        );
+        let gemini = resolve_agent("gemini", &overrides).unwrap();
+        assert_eq!(
+            gemini.teleport.shadow_config,
+            TeleportShadowConfigKind::GeminiSettings
+        );
+        let codex = resolve_agent("codex", &overrides).unwrap();
+        assert_eq!(
+            codex.teleport.support,
+            TeleportSupportLevel::WarnRecommendLocalIdentity
+        );
+        assert!(codex.teleport.advisory_note.is_some());
     }
 }

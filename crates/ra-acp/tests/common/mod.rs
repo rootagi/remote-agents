@@ -553,6 +553,9 @@ impl MockAgentHarness {
             native_codex: false,
             remote_backend: None,
             mcp_servers: Vec::new(),
+            clear_inherited_env: false,
+            initial_prompt_preamble: None,
+            teleport_tool_policy: ra_acp::TeleportToolPolicy::Disabled,
         }
     }
 

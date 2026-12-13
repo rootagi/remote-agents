@@ -405,6 +405,8 @@ pub async fn spawn_codex_native(
                 cmd_tx,
                 pending_approvals,
                 pgid,
+                blocked_local_tools: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                closed: std::sync::atomic::AtomicBool::new(false),
             })
         }
         Err(err) => {

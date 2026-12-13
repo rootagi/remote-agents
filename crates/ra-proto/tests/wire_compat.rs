@@ -531,6 +531,15 @@ fn phase1_zero_login_teleport_and_port_tunnel_wire_roundtrip_and_redaction() {
             create_dirs: true,
             additional_directories: vec![],
         },
+        DaemonRequest::RemoteFsGrep {
+            workspace: "/srv/app".into(),
+            path: Some("src".into()),
+            pattern: "fn hi".into(),
+            glob: Some("*.rs".into()),
+            case_insensitive: false,
+            max_matches: 50,
+            additional_directories: vec![],
+        },
         DaemonRequest::RemotePtySpawn {
             cwd: "/srv/app".into(),
             command: "cargo".into(),
@@ -538,6 +547,8 @@ fn phase1_zero_login_teleport_and_port_tunnel_wire_roundtrip_and_redaction() {
             env: vec![("RUST_LOG".into(), "info".into())],
             cols: 120,
             rows: 40,
+            workspace: Some("/srv/app".into()),
+            additional_directories: vec![],
         },
         DaemonRequest::RemotePtyOutput { pty_id },
         DaemonRequest::RemotePtyWait {

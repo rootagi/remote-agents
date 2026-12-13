@@ -321,6 +321,8 @@ pub async fn run_headless_exec(cfg: &AppConfig, params: ExecRunParams) -> anyhow
                 env: Vec::new(),
                 cols: 120,
                 rows: 40,
+                workspace: Some(effective_cwd.clone()),
+                additional_directories: Vec::new(),
             })
             .await?
         else {

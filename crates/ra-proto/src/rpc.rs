@@ -418,12 +418,29 @@ pub enum DaemonRequest {
         path: String,
         #[serde(default)]
         max_entries: usize,
+        #[serde(default)]
+        additional_directories: Vec<String>,
     },
     /// Search files inside a remote workspace path without requiring a daemon session.
     RemoteFsSearch {
         workspace: String,
         query: String,
         limit: usize,
+    },
+    /// Search file contents inside a remote workspace path without requiring a daemon session.
+    RemoteFsGrep {
+        workspace: String,
+        #[serde(default)]
+        path: Option<String>,
+        pattern: String,
+        #[serde(default)]
+        glob: Option<String>,
+        #[serde(default)]
+        case_insensitive: bool,
+        #[serde(default)]
+        max_matches: usize,
+        #[serde(default)]
+        additional_directories: Vec<String>,
     },
     /// Spawn a remote PTY process inside `cwd` for `--teleport` ACP `terminal/create`.
     RemotePtySpawn {
@@ -433,6 +450,10 @@ pub enum DaemonRequest {
         env: Vec<(String, String)>,
         cols: u16,
         rows: u16,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        additional_directories: Vec<String>,
     },
     /// Poll buffered output and current exit status for a `--teleport` remote PTY.
     RemotePtyOutput {
@@ -554,6 +575,14 @@ pub struct RemoteFileMatch {
     pub indices: Option<Vec<usize>>,
 }
 
+/// Content search match returned by `RemoteFsGrep` inside a remote workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteGrepMatch {
+    pub path: String,
+    pub line: u32,
+    pub text: String,
+}
+
 /// Per-file diff entry returned by `WorkspaceGitDiff`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteGitFileDiff {
@@ -649,6 +678,10 @@ pub enum DaemonResponse {
     },
     RemoteFsEntries {
         entries: Vec<String>,
+    },
+    RemoteFsGrepResult {
+        matches: Vec<RemoteGrepMatch>,
+        truncated: bool,
     },
     RemotePtySpawned {
         pty_id: Uuid,

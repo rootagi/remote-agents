@@ -6,7 +6,8 @@ pub mod secrets;
 
 pub use agents::{
     AgentCatalogEntry, IntegrationKind, RegistryAgent, RegistryBinaryTarget, RegistryDistribution,
-    RegistryManifest, RegistryNpxDist, builtin_agents, canonical_agent_id, parse_registry_manifest,
+    RegistryManifest, RegistryNpxDist, TeleportAgentProfile, TeleportShadowConfigKind,
+    TeleportSupportLevel, builtin_agents, canonical_agent_id, parse_registry_manifest,
     resolve_agent,
 };
 pub use config::{

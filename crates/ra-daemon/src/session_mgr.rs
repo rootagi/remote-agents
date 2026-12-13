@@ -346,6 +346,9 @@ impl SessionManager {
             native_codex,
             remote_backend: None,
             mcp_servers: Vec::new(),
+            clear_inherited_env: false,
+            initial_prompt_preamble: None,
+            teleport_tool_policy: ra_acp::TeleportToolPolicy::Disabled,
         };
 
         let handle = AcpAgentHandle::spawn_and_start(spec, event_tx.clone())
@@ -518,6 +521,9 @@ impl SessionManager {
             native_codex,
             remote_backend: None,
             mcp_servers: Vec::new(),
+            clear_inherited_env: false,
+            initial_prompt_preamble: None,
+            teleport_tool_policy: ra_acp::TeleportToolPolicy::Disabled,
         };
 
         let handle = AcpAgentHandle::spawn_and_start(spec, event_tx.clone())

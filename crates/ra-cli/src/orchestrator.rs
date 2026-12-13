@@ -1008,15 +1008,26 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
             ))
             .await?;
         }
-        Commands::InternalMcpBridge { host, workspace } => {
-            Box::pin(crate::teleport::run_internal_mcp_bridge(
-                &cfg,
-                &host,
-                &workspace,
-                cli.batch,
-                ssh_backend,
-            ))
-            .await?;
+        Commands::InternalMcpBridge {
+            ipc,
+            host,
+            workspace,
+        } => {
+            if let Some(endpoint) = ipc {
+                Box::pin(crate::teleport::run_internal_mcp_ipc_proxy(&endpoint)).await?;
+            } else {
+                let host = host.context("`internal-mcp-bridge` requires `--ipc` or `--host`")?;
+                let workspace =
+                    workspace.context("`internal-mcp-bridge` requires `--ipc` or `--workspace`")?;
+                Box::pin(crate::teleport::run_internal_mcp_bridge(
+                    &cfg,
+                    &host,
+                    &workspace,
+                    cli.batch,
+                    ssh_backend,
+                ))
+                .await?;
+            }
         }
         Commands::InternalMeshMcpBridge { mounts } => {
             let parsed: Vec<crate::mesh::MeshMountSpec> = mounts
@@ -1083,6 +1094,16 @@ async fn run_start_flow(
     let use_teleport =
         args.teleport || cfg.defaults.execution_mode == ra_config::ExecutionMode::Teleport;
     if use_teleport {
+        if args.native_codex {
+            anyhow::bail!(
+                "`--native-codex` is not supported with `--teleport`; omit `--native-codex` or use `--auth-mode=local-identity` to run native Codex directly on the remote host."
+            );
+        }
+        if matches!(args.protocol, Some(crate::cli::ProtocolArg::V2)) {
+            anyhow::bail!(
+                "`--protocol v2` is not supported with `--teleport` because ACP v1 is required for client fs/terminal callbacks; omit `--protocol` or pass `--protocol v1`."
+            );
+        }
         return crate::teleport::run_teleport_session(
             cfg,
             crate::teleport::TeleportRunParams {
