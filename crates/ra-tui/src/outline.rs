@@ -474,7 +474,7 @@ impl SessionOutline {
     }
 
     /// Record a flushed `ExecCell` stage with clean commands and output.
-    pub fn record_exec_cell(&mut self, cell_index: usize, exec: &ExecCell) {
+    pub(crate) fn record_exec_cell(&mut self, cell_index: usize, exec: &ExecCell) {
         let calls: Vec<_> = exec.iter_calls().collect();
         let mut commands = Vec::with_capacity(calls.len());
         let mut outputs = Vec::new();

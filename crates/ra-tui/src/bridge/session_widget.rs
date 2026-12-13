@@ -1962,7 +1962,7 @@ impl RemoteSessionWidget {
                     }
                 }
                 other if other.starts_with("--turn=") => {
-                    if let Some(n) = other.trim_start_matches("--turn=").parse::<usize>().ok() {
+                    if let Ok(n) = other.trim_start_matches("--turn=").parse::<usize>() {
                         turn_number = Some(n);
                     } else {
                         self.push_info_notice("Usage: /export [path] [--full|--qa|--turn <N>]");
