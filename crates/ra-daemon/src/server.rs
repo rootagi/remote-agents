@@ -4,7 +4,8 @@ use crate::auth::{logout_provider, probe_auth_status};
 use crate::broker::{BrokerChannelTable, BrokerManager, ClientBrokerLink, dispatch_broker_frame};
 use crate::installer::install_agent_on_host;
 use crate::remote_exec::{
-    RemotePtyManager, remote_fs_list, remote_fs_read, remote_fs_search, remote_fs_write,
+    RemotePtyManager, remote_fs_grep, remote_fs_list, remote_fs_read, remote_fs_search,
+    remote_fs_write,
 };
 use crate::session_mgr::SessionManager;
 use crate::snapshots::WorkspaceSnapshotter;
@@ -1028,7 +1029,7 @@ async fn dispatch_request(
             path,
             max_entries,
         } => {
-            let entries = remote_fs_list(workspace, path, max_entries).await?;
+            let entries = remote_fs_list(workspace, path, max_entries, Vec::new()).await?;
             Ok(DaemonResponse::RemoteFsEntries { entries })
         }
         DaemonRequest::RemoteFsSearch {
@@ -1038,6 +1039,27 @@ async fn dispatch_request(
         } => {
             let matches = remote_fs_search(workspace, query, limit).await;
             Ok(DaemonResponse::WorkspaceFileSearchResult { matches })
+        }
+        DaemonRequest::RemoteFsGrep {
+            workspace,
+            path,
+            pattern,
+            glob,
+            case_insensitive,
+            max_matches,
+            additional_directories,
+        } => {
+            let (matches, truncated) = remote_fs_grep(
+                workspace,
+                path,
+                pattern,
+                glob,
+                case_insensitive,
+                max_matches,
+                additional_directories,
+            )
+            .await?;
+            Ok(DaemonResponse::RemoteFsGrepResult { matches, truncated })
         }
         DaemonRequest::RemotePtySpawn {
             cwd,
@@ -1049,7 +1071,45 @@ async fn dispatch_request(
         } => {
             let pty_id = ctx
                 .remote_ptys
-                .spawn(cwd, command, args, env, cols, rows, ctx.mgr.probed_env())
+                .spawn(
+                    cwd,
+                    command,
+                    args,
+                    env,
+                    cols,
+                    rows,
+                    ctx.mgr.probed_env(),
+                    None,
+                    Vec::new(),
+                    Some(client_id),
+                )
+                .await?;
+            Ok(DaemonResponse::RemotePtySpawned { pty_id })
+        }
+        DaemonRequest::RemotePtySpawnConfined {
+            workspace,
+            cwd,
+            command,
+            args,
+            env,
+            cols,
+            rows,
+            additional_directories,
+        } => {
+            let pty_id = ctx
+                .remote_ptys
+                .spawn(
+                    cwd,
+                    command,
+                    args,
+                    env,
+                    cols,
+                    rows,
+                    ctx.mgr.probed_env(),
+                    Some(workspace),
+                    additional_directories,
+                    Some(client_id),
+                )
                 .await?;
             Ok(DaemonResponse::RemotePtySpawned { pty_id })
         }

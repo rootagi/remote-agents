@@ -21,7 +21,7 @@ pub use rpc::{
     BrokerEndpointInfo, BrokerLlmApi, BrokerProviderRequest, CheckpointForkResult,
     CheckpointRestoreResult, CheckpointSummary, DaemonRequest, DaemonResponse, DaemonStatusInfo,
     EphemeralAuthFile, EphemeralEnvVar, HostEnvStatus, PruneReport, RemoteFileMatch,
-    RemoteGitDiffSummary, RemoteGitFileDiff, RemotePortInfo, RpcEnvelope, RpcReply, SshBackendKind,
-    WorkspaceInfo, WorktreeEntry, WorktreeSpec,
+    RemoteGitDiffSummary, RemoteGitFileDiff, RemoteGrepMatch, RemotePortInfo, RpcEnvelope,
+    RpcReply, SshBackendKind, WorkspaceInfo, WorktreeEntry, WorktreeSpec,
 };
 pub use sanitize::sanitize_terminal_text;

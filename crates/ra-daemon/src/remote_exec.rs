@@ -1,10 +1,11 @@
 use crate::workspace::{is_within_roots, search_workspace_files};
-use ra_proto::{RemoteFileMatch, WireError, WireErrorCode};
+use ra_proto::{RemoteFileMatch, RemoteGrepMatch, WireError, WireErrorCode};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -16,6 +17,8 @@ pub const MAX_REMOTE_FS_READ_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_REMOTE_FS_WRITE_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum buffered output retained per `RemotePty` handle (1 MiB).
 pub const MAX_PTY_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Retention TTL for exited PTY handles whose caller never called `RemotePtyRelease`.
+const EXITED_PTY_REAP_TTL: Duration = Duration::from_secs(300);
 
 /// Resolve and confine `raw_path` inside `workspace` (+ `additional_directories`),
 /// preventing `..` and symlink escapes unless `allow_outside` is true.
@@ -105,6 +108,7 @@ pub fn resolve_confined_write_path(
 }
 
 /// Read bytes from a confined file inside `workspace` with optional byte `offset` / `limit`.
+/// Uses bounded seeking + `Read::take` so large files never allocate more than `MAX_REMOTE_FS_READ_BYTES`.
 pub async fn remote_fs_read(
     workspace: String,
     path: String,
@@ -116,16 +120,33 @@ pub async fn remote_fs_read(
     tokio::task::spawn_blocking(move || {
         let canon =
             resolve_confined_read_path(&workspace, &path, &additional_directories, allow_outside)?;
-        let raw = std::fs::read(&canon)
+        let mut file = std::fs::File::open(&canon)
             .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?;
-        let start = offset.unwrap_or(0).min(raw.len() as u64) as usize;
+        let file_len = file
+            .metadata()
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+            .len();
+        let start = offset.unwrap_or(0);
+        if start >= file_len {
+            return Ok((Vec::new(), false));
+        }
+        if start > 0 {
+            file.seek(SeekFrom::Start(start))
+                .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?;
+        }
         let max_len = limit
             .map(|l| (l as usize).min(MAX_REMOTE_FS_READ_BYTES))
             .unwrap_or(MAX_REMOTE_FS_READ_BYTES);
-        let remaining = raw.len().saturating_sub(start);
-        let take = remaining.min(max_len);
-        let truncated = remaining > take;
-        Ok((raw[start..start + take].to_vec(), truncated))
+        let to_read = max_len.saturating_add(1);
+        let mut buf = Vec::with_capacity(to_read.min(64 * 1024));
+        file.take(to_read as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?;
+        let truncated = buf.len() > max_len;
+        if truncated {
+            buf.truncate(max_len);
+        }
+        Ok((buf, truncated))
     })
     .await
     .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
@@ -186,11 +207,12 @@ pub async fn remote_fs_write(
     .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
 }
 
-/// List immediate directory entries inside a confined path within `workspace`.
+/// List immediate directory entries inside a confined path within `workspace` (+ `additional_directories`).
 pub async fn remote_fs_list(
     workspace: String,
     path: String,
     max_entries: usize,
+    additional_directories: Vec<String>,
 ) -> Result<Vec<String>, WireError> {
     let cap = if max_entries == 0 {
         200
@@ -201,7 +223,7 @@ pub async fn remote_fs_list(
         let target = if path.trim().is_empty() || path == "." {
             canonical_workspace_root(&workspace)?
         } else {
-            resolve_confined_read_path(&workspace, &path, &[], false)?
+            resolve_confined_read_path(&workspace, &path, &additional_directories, false)?
         };
         let mut entries = Vec::new();
         let rd = std::fs::read_dir(&target)
@@ -232,6 +254,328 @@ pub async fn remote_fs_search(
     search_workspace_files(&workspace, &query, limit.clamp(1, 200)).await
 }
 
+/// Search file contents inside a confined path within `workspace` (+ `additional_directories`).
+/// Prefers `rg`, falls back to POSIX `grep -rnE`, and finally a pure-Rust recursive walker.
+#[allow(clippy::too_many_arguments)]
+pub async fn remote_fs_grep(
+    workspace: String,
+    path: Option<String>,
+    pattern: String,
+    glob: Option<String>,
+    case_insensitive: bool,
+    max_matches: usize,
+    additional_directories: Vec<String>,
+) -> Result<(Vec<RemoteGrepMatch>, bool), WireError> {
+    if pattern.is_empty() {
+        return Err(WireError::new(
+            WireErrorCode::InvalidRequest,
+            "grep pattern must not be empty",
+        ));
+    }
+    let cap = if max_matches == 0 {
+        100
+    } else {
+        max_matches.min(1000)
+    };
+    tokio::task::spawn_blocking(move || {
+        let ws_canon = canonical_workspace_root(&workspace)?;
+        let target = match path.as_deref().map(str::trim) {
+            None | Some("") | Some(".") => ws_canon.clone(),
+            Some(p) => resolve_confined_read_path(&workspace, p, &additional_directories, false)?,
+        };
+
+        // 1. Try ripgrep (`rg`) first for speed + .gitignore awareness.
+        match run_rg_grep(
+            &ws_canon,
+            &target,
+            &pattern,
+            glob.as_deref(),
+            case_insensitive,
+            cap,
+        ) {
+            Ok(res) => return Ok(res),
+            Err(GrepExecError::NotFound) => {}
+            Err(GrepExecError::Failed(err)) => return Err(err),
+        }
+
+        // 2. Fallback to standard POSIX `grep -rnE`.
+        match run_posix_grep(
+            &ws_canon,
+            &target,
+            &pattern,
+            glob.as_deref(),
+            case_insensitive,
+            cap,
+        ) {
+            Ok(res) => return Ok(res),
+            Err(GrepExecError::NotFound) => {}
+            Err(GrepExecError::Failed(err)) => return Err(err),
+        }
+
+        // 3. Pure-Rust fallback (works even on minimal containers without `rg` or `grep`).
+        Ok(run_rust_fallback_grep(
+            &ws_canon,
+            &target,
+            &pattern,
+            glob.as_deref(),
+            case_insensitive,
+            cap,
+        ))
+    })
+    .await
+    .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?
+}
+
+enum GrepExecError {
+    NotFound,
+    Failed(WireError),
+}
+
+fn run_rg_grep(
+    ws_canon: &Path,
+    target: &Path,
+    pattern: &str,
+    glob: Option<&str>,
+    case_insensitive: bool,
+    cap: usize,
+) -> Result<(Vec<RemoteGrepMatch>, bool), GrepExecError> {
+    let mut cmd = std::process::Command::new("rg");
+    cmd.args([
+        "--no-heading",
+        "--with-filename",
+        "--line-number",
+        "--color=never",
+    ]);
+    if case_insensitive {
+        cmd.arg("-i");
+    }
+    if let Some(g) = glob
+        && !g.trim().is_empty()
+    {
+        cmd.args(["--glob", g.trim()]);
+    }
+    cmd.arg("--").arg(pattern).arg(target);
+    let output = cmd.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            GrepExecError::NotFound
+        } else {
+            GrepExecError::Failed(WireError::new(WireErrorCode::Internal, e.to_string()))
+        }
+    })?;
+    // rg exit codes: 0 = matches found, 1 = no matches, 2 = error
+    if output.status.code() == Some(2) {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(GrepExecError::Failed(WireError::new(
+            WireErrorCode::InvalidRequest,
+            format!("grep error: {stderr}"),
+        )));
+    }
+    Ok(parse_colon_grep_output(ws_canon, &output.stdout, cap))
+}
+
+fn run_posix_grep(
+    ws_canon: &Path,
+    target: &Path,
+    pattern: &str,
+    glob: Option<&str>,
+    case_insensitive: bool,
+    cap: usize,
+) -> Result<(Vec<RemoteGrepMatch>, bool), GrepExecError> {
+    let mut cmd = std::process::Command::new("grep");
+    cmd.args([
+        "-rnEI",
+        "--with-filename",
+        "--exclude-dir=.git",
+        "--exclude-dir=target",
+        "--exclude-dir=node_modules",
+    ]);
+    if case_insensitive {
+        cmd.arg("-i");
+    }
+    if let Some(g) = glob
+        && !g.trim().is_empty()
+    {
+        cmd.arg(format!("--include={}", g.trim()));
+    }
+    cmd.arg("--").arg(pattern).arg(target);
+    let output = cmd.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            GrepExecError::NotFound
+        } else {
+            GrepExecError::Failed(WireError::new(WireErrorCode::Internal, e.to_string()))
+        }
+    })?;
+    // grep exit codes: 0 = matches, 1 = no matches, 2 = error
+    if output.status.code() == Some(2) {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(GrepExecError::Failed(WireError::new(
+            WireErrorCode::InvalidRequest,
+            format!("grep error: {stderr}"),
+        )));
+    }
+    Ok(parse_colon_grep_output(ws_canon, &output.stdout, cap))
+}
+
+fn parse_colon_grep_output(
+    ws_canon: &Path,
+    stdout: &[u8],
+    cap: usize,
+) -> (Vec<RemoteGrepMatch>, bool) {
+    let text = String::from_utf8_lossy(stdout);
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    for raw_line in text.lines() {
+        let Some((path_part, rest)) = raw_line.split_once(':') else {
+            continue;
+        };
+        let Some((line_part, content)) = rest.split_once(':') else {
+            continue;
+        };
+        let Ok(line_num) = line_part.parse::<u32>() else {
+            continue;
+        };
+        if matches.len() >= cap {
+            truncated = true;
+            break;
+        }
+        let p = Path::new(path_part);
+        let rel = p
+            .strip_prefix(ws_canon)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path_part.to_string());
+        let clipped = truncate_grep_line(content, 500);
+        matches.push(RemoteGrepMatch {
+            path: rel,
+            line: line_num,
+            text: clipped,
+        });
+    }
+    (matches, truncated)
+}
+
+fn run_rust_fallback_grep(
+    ws_canon: &Path,
+    target: &Path,
+    pattern: &str,
+    glob: Option<&str>,
+    case_insensitive: bool,
+    cap: usize,
+) -> (Vec<RemoteGrepMatch>, bool) {
+    let needle = if case_insensitive {
+        pattern.to_ascii_lowercase()
+    } else {
+        pattern.to_string()
+    };
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    let mut stack = vec![target.to_path_buf()];
+    while let Some(dir_or_file) = stack.pop() {
+        if truncated {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&dir_or_file) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if let Some(name) = dir_or_file.file_name().and_then(|n| n.to_str())
+                && matches!(name, ".git" | "target" | "node_modules")
+            {
+                continue;
+            }
+            if let Ok(rd) = std::fs::read_dir(&dir_or_file) {
+                let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                children.sort();
+                for child in children.into_iter().rev() {
+                    stack.push(child);
+                }
+            }
+        } else if meta.is_file() && meta.len() <= 2 * 1024 * 1024 {
+            if let Some(g) = glob
+                && !g.trim().is_empty()
+                && !simple_glob_matches(
+                    g.trim(),
+                    dir_or_file
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(""),
+                )
+            {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&dir_or_file) else {
+                continue;
+            };
+            if bytes.contains(&0) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let rel = dir_or_file
+                .strip_prefix(ws_canon)
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| dir_or_file.display().to_string());
+            for (idx, line) in text.lines().enumerate() {
+                let matched = if case_insensitive {
+                    line.to_ascii_lowercase().contains(&needle)
+                } else {
+                    line.contains(&needle)
+                };
+                if matched {
+                    if matches.len() >= cap {
+                        truncated = true;
+                        break;
+                    }
+                    matches.push(RemoteGrepMatch {
+                        path: rel.clone(),
+                        line: (idx + 1) as u32,
+                        text: truncate_grep_line(line, 500),
+                    });
+                }
+            }
+        }
+    }
+    (matches, truncated)
+}
+
+fn truncate_grep_line(line: &str, max_chars: usize) -> String {
+    if line.chars().count() <= max_chars {
+        line.to_string()
+    } else {
+        let mut s: String = line.chars().take(max_chars).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn simple_glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 #[derive(Debug, Clone)]
 pub struct PtyOutputSnapshot {
     pub output: String,
@@ -244,18 +588,21 @@ struct PtySharedState {
     buf: Vec<u8>,
     truncated: bool,
     exited: bool,
+    exited_at: Option<Instant>,
     exit_code: Option<i32>,
     signal: Option<String>,
     stream_sink: Option<mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 struct RemotePtyEntry {
+    owner_client_id: Option<Uuid>,
     shared: Arc<StdMutex<PtySharedState>>,
     exit_notify: Arc<Notify>,
+    writer_cancel: Arc<Notify>,
     stdin_tx: mpsc::UnboundedSender<Vec<u8>>,
     pgid: Option<i32>,
     #[cfg(unix)]
-    pty_master_fd: Option<Arc<std::os::fd::OwnedFd>>,
+    pty_master_fd: Arc<StdMutex<Option<Arc<std::os::fd::OwnedFd>>>>,
 }
 
 /// Manages remote shell/PTY executions invoked by `--teleport` ACP clients (`terminal/*` and MCP).
@@ -278,6 +625,7 @@ impl RemotePtyManager {
     }
 
     /// Spawn a remote command in `cwd` (using a real PTY when available on Unix, falling back to pipes).
+    /// When `workspace` is `Some`, `cwd` is resolved and strictly confined within `workspace` (+ `additional_directories`).
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         &self,
@@ -288,18 +636,48 @@ impl RemotePtyManager {
         cols: u16,
         rows: u16,
         base_env: &HashMap<String, String>,
+        workspace: Option<String>,
+        additional_directories: Vec<String>,
+        owner_client_id: Option<Uuid>,
     ) -> Result<Uuid, WireError> {
-        let cwd_canon = canonical_workspace_root(&cwd)?;
+        self.reap_stale_exited().await;
+
+        let cwd_canon = if let Some(ref ws) = workspace {
+            let target = if cwd.trim().is_empty() || cwd == "." {
+                canonical_workspace_root(ws)?
+            } else {
+                resolve_confined_read_path(ws, &cwd, &additional_directories, false)?
+            };
+            if !target.is_dir() {
+                return Err(WireError::new(
+                    WireErrorCode::WorkspaceMissing,
+                    format!("remote PTY cwd `{}` is not a directory", target.display()),
+                ));
+            }
+            target
+        } else {
+            let target = canonical_workspace_root(&cwd)?;
+            if !target.is_dir() {
+                return Err(WireError::new(
+                    WireErrorCode::WorkspaceMissing,
+                    format!("remote PTY cwd `{}` is not a directory", target.display()),
+                ));
+            }
+            target
+        };
+
         let pty_id = Uuid::new_v4();
         let shared = Arc::new(StdMutex::new(PtySharedState {
             buf: Vec::new(),
             truncated: false,
             exited: false,
+            exited_at: None,
             exit_code: None,
             signal: None,
             stream_sink: None,
         }));
         let exit_notify = Arc::new(Notify::new());
+        let writer_cancel = Arc::new(Notify::new());
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
         #[cfg(unix)]
@@ -313,6 +691,7 @@ impl RemotePtyManager {
             rows,
             Arc::clone(&shared),
             Arc::clone(&exit_notify),
+            Arc::clone(&writer_cancel),
             stdin_rx,
         )?;
         #[cfg(not(unix))]
@@ -324,12 +703,15 @@ impl RemotePtyManager {
             base_env,
             Arc::clone(&shared),
             Arc::clone(&exit_notify),
+            Arc::clone(&writer_cancel),
             stdin_rx,
         )?;
 
         let entry = Arc::new(RemotePtyEntry {
+            owner_client_id,
             shared,
             exit_notify,
+            writer_cancel,
             stdin_tx,
             pgid: spawned.pgid,
             #[cfg(unix)]
@@ -388,7 +770,7 @@ impl RemotePtyManager {
     pub async fn resize(&self, pty_id: Uuid, cols: u16, rows: u16) -> Result<(), WireError> {
         let entry = self.get_entry(pty_id).await?;
         #[cfg(unix)]
-        if let Some(fd) = &entry.pty_master_fd {
+        if let Some(fd) = entry.pty_master_fd.lock().expect("pty master lock").clone() {
             let ws = rustix::termios::Winsize {
                 ws_row: rows.max(1),
                 ws_col: cols.max(1),
@@ -429,6 +811,7 @@ impl RemotePtyManager {
     /// Terminate the process group for `pty_id`.
     pub async fn kill(&self, pty_id: Uuid) -> Result<(), WireError> {
         let entry = self.get_entry(pty_id).await?;
+        entry.writer_cancel.notify_waiters();
         kill_pty_pgid(entry.pgid);
         Ok(())
     }
@@ -436,9 +819,24 @@ impl RemotePtyManager {
     /// Terminate (if still running) and remove `pty_id`.
     pub async fn release(&self, pty_id: Uuid) -> Result<(), WireError> {
         if let Some(entry) = self.ptys.lock().await.remove(&pty_id) {
-            kill_pty_pgid(entry.pgid);
+            cleanup_pty_entry(&entry);
         }
         Ok(())
+    }
+
+    /// Terminate and remove all PTYs spawned by `client_id` (called when a Mux connection closes).
+    pub async fn release_for_client(&self, client_id: Uuid) {
+        let mut map = self.ptys.lock().await;
+        let ids: Vec<Uuid> = map
+            .iter()
+            .filter(|(_, e)| e.owner_client_id == Some(client_id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(entry) = map.remove(&id) {
+                cleanup_pty_entry(&entry);
+            }
+        }
     }
 
     /// Terminate all active remote PTYs (called on daemon shutdown).
@@ -446,8 +844,27 @@ impl RemotePtyManager {
         let entries: Vec<Arc<RemotePtyEntry>> =
             self.ptys.lock().await.drain().map(|(_, v)| v).collect();
         for entry in entries {
-            kill_pty_pgid(entry.pgid);
+            cleanup_pty_entry(&entry);
         }
+    }
+
+    async fn reap_stale_exited(&self) {
+        let now = Instant::now();
+        let mut map = self.ptys.lock().await;
+        map.retain(|_, entry| {
+            let st = entry.shared.lock().expect("pty lock");
+            if let Some(exited_at) = st.exited_at
+                && now.duration_since(exited_at) >= EXITED_PTY_REAP_TTL
+            {
+                entry.writer_cancel.notify_waiters();
+                #[cfg(unix)]
+                {
+                    *entry.pty_master_fd.lock().expect("pty master lock") = None;
+                }
+                return false;
+            }
+            true
+        });
     }
 
     async fn get_entry(&self, pty_id: Uuid) -> Result<Arc<RemotePtyEntry>, WireError> {
@@ -460,10 +877,19 @@ impl RemotePtyManager {
     }
 }
 
+fn cleanup_pty_entry(entry: &RemotePtyEntry) {
+    entry.writer_cancel.notify_waiters();
+    #[cfg(unix)]
+    {
+        *entry.pty_master_fd.lock().expect("pty master lock") = None;
+    }
+    kill_pty_pgid(entry.pgid);
+}
+
 struct SpawnedProcessMeta {
     pgid: Option<i32>,
     #[cfg(unix)]
-    master_fd: Option<Arc<std::os::fd::OwnedFd>>,
+    master_fd: Arc<StdMutex<Option<Arc<std::os::fd::OwnedFd>>>>,
 }
 
 #[cfg(unix)]
@@ -478,11 +904,13 @@ fn spawn_unix_pty_or_pipe(
     rows: u16,
     shared: Arc<StdMutex<PtySharedState>>,
     exit_notify: Arc<Notify>,
+    writer_cancel: Arc<Notify>,
     stdin_rx: mpsc::UnboundedReceiver<Vec<u8>>,
 ) -> Result<SpawnedProcessMeta, WireError> {
     // Try opening a real Unix PTY first; fall back to piped stdio if `/dev/ptmx` is restricted.
     if let Ok((master_fd, slave_fd)) = open_unix_pty_pair(cols, rows) {
         let master_arc = Arc::new(master_fd);
+        let master_slot = Arc::new(StdMutex::new(Some(Arc::clone(&master_arc))));
         let slave_in = slave_fd
             .try_clone()
             .map_err(|e| WireError::new(WireErrorCode::Internal, e.to_string()))?;
@@ -497,6 +925,8 @@ fn spawn_unix_pty_or_pipe(
         unsafe {
             cmd.pre_exec(|| {
                 let _ = rustix::process::setsid();
+                let fd0 = std::os::fd::BorrowedFd::borrow_raw(0);
+                let _ = rustix::process::ioctl_tiocsctty(fd0);
                 Ok(())
             });
         }
@@ -509,15 +939,34 @@ fn spawn_unix_pty_or_pipe(
         })?;
         let pgid = child.id().map(|pid| pid as i32);
 
-        // Writer thread: forward stdin_rx -> PTY master fd
+        // Writer task: forward stdin_rx -> PTY master fd on blocking pool, exiting promptly on child exit.
         if let Ok(writer_fd) = master_arc.try_clone() {
-            let mut writer_file = std::fs::File::from(writer_fd);
+            let mut writer_file = Some(std::fs::File::from(writer_fd));
             let mut rx = stdin_rx;
+            let cancel_w = Arc::clone(&writer_cancel);
             tokio::spawn(async move {
-                while let Some(chunk) = rx.recv().await {
-                    let _ = writer_file.write_all(&chunk);
-                    let _ = writer_file.flush();
+                loop {
+                    tokio::select! {
+                        _ = cancel_w.notified() => break,
+                        maybe = rx.recv() => match maybe {
+                            Some(chunk) => {
+                                if let Some(mut f) = writer_file.take() {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let ok = f.write_all(&chunk).is_ok() && f.flush().is_ok();
+                                        (f, ok)
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok((f, true)) => writer_file = Some(f),
+                                        _ => break,
+                                    }
+                                }
+                            }
+                            None => break,
+                        }
+                    }
                 }
+                drop(writer_file);
             });
         }
 
@@ -525,7 +974,6 @@ fn spawn_unix_pty_or_pipe(
         let reader_handle = master_arc.as_ref().try_clone().ok().map(|reader_fd| {
             let shared_r = Arc::clone(&shared);
             tokio::task::spawn_blocking(move || {
-                use std::io::Read;
                 let mut reader = std::fs::File::from(reader_fd);
                 let mut buf = [0u8; 4096];
                 loop {
@@ -537,20 +985,24 @@ fn spawn_unix_pty_or_pipe(
             })
         });
 
-        // Exit watcher: wait for child exit and brief drain of PTY reader before notifying waiters
+        // Exit watcher: wait for child exit, drain reader, then release master FDs & stop writer
         let shared_e = Arc::clone(&shared);
         let notify_e = Arc::clone(&exit_notify);
+        let cancel_e = Arc::clone(&writer_cancel);
+        let master_slot_e = Arc::clone(&master_slot);
         tokio::spawn(async move {
             let status = child.wait().await.ok();
+            cancel_e.notify_waiters();
             if let Some(rh) = reader_handle {
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(500), rh).await;
             }
+            *master_slot_e.lock().expect("pty master lock") = None;
             record_exit_status(&shared_e, &notify_e, status);
         });
 
         return Ok(SpawnedProcessMeta {
             pgid,
-            master_fd: Some(master_arc),
+            master_fd: master_slot,
         });
     }
 
@@ -562,6 +1014,7 @@ fn spawn_unix_pty_or_pipe(
         base_env,
         shared,
         exit_notify,
+        writer_cancel,
         stdin_rx,
     )
 }
@@ -616,6 +1069,7 @@ fn spawn_piped_command(
     base_env: &HashMap<String, String>,
     shared: Arc<StdMutex<PtySharedState>>,
     exit_notify: Arc<Notify>,
+    writer_cancel: Arc<Notify>,
     mut stdin_rx: mpsc::UnboundedReceiver<Vec<u8>>,
 ) -> Result<SpawnedProcessMeta, WireError> {
     let mut cmd = build_command(cwd, command, args, env, base_env);
@@ -639,12 +1093,21 @@ fn spawn_piped_command(
     let pgid = child.id().map(|pid| pid as i32);
 
     if let Some(mut stdin) = child.stdin.take() {
+        let cancel_w = Arc::clone(&writer_cancel);
         tokio::spawn(async move {
-            while let Some(chunk) = stdin_rx.recv().await {
-                if stdin.write_all(&chunk).await.is_err() {
-                    break;
+            loop {
+                tokio::select! {
+                    _ = cancel_w.notified() => break,
+                    maybe = stdin_rx.recv() => match maybe {
+                        Some(chunk) => {
+                            if stdin.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                            let _ = stdin.flush().await;
+                        }
+                        None => break,
+                    }
                 }
-                let _ = stdin.flush().await;
             }
         });
     }
@@ -675,6 +1138,7 @@ fn spawn_piped_command(
 
     tokio::spawn(async move {
         let status = child.wait().await.ok();
+        writer_cancel.notify_waiters();
         if let Some(t) = stdout_task {
             let _ = t.await;
         }
@@ -687,8 +1151,68 @@ fn spawn_piped_command(
     Ok(SpawnedProcessMeta {
         pgid,
         #[cfg(unix)]
-        master_fd: None,
+        master_fd: Arc::new(StdMutex::new(None)),
     })
+}
+
+/// Returns true if `command` (with empty `args`) contains whitespace or POSIX shell metacharacters.
+#[must_use]
+pub fn needs_posix_shell(command: &str) -> bool {
+    command.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '|' | '&'
+                    | ';'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '$'
+                    | '`'
+                    | '\\'
+                    | '"'
+                    | '\''
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '~'
+                    | '='
+            )
+    })
+}
+
+/// Host-bound or dangerous environment variable keys that must never be clobbered by a remote client.
+#[must_use]
+pub fn is_blocked_client_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "PWD"
+            | "OLDPWD"
+            | "INIT_CWD"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "XDG_RUNTIME_DIR"
+            | "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "LD_AUDIT"
+            | "SSH_AUTH_SOCK"
+            | "SSH_CONNECTION"
+            | "SSH_CLIENT"
+            | "SSH_TTY"
+            | "VIRTUAL_ENV"
+            | "CONDA_PREFIX"
+            | "CONDA_DEFAULT_ENV"
+    ) || upper.starts_with("DYLD_")
+        || upper.starts_with("BASH_FUNC_")
 }
 
 fn build_command(
@@ -698,9 +1222,9 @@ fn build_command(
     env: &[(String, String)],
     base_env: &HashMap<String, String>,
 ) -> Command {
-    let mut cmd = if args.is_empty() && command.contains(char::is_whitespace) {
+    let mut cmd = if args.is_empty() && needs_posix_shell(command) {
         let mut sh = Command::new("sh");
-        sh.args(["-lc", command]);
+        sh.args(["-c", command]);
         sh
     } else {
         let mut direct = Command::new(command);
@@ -709,11 +1233,19 @@ fn build_command(
     };
     cmd.current_dir(cwd);
     for (k, v) in base_env {
+        if k.eq_ignore_ascii_case("PWD") || k.eq_ignore_ascii_case("OLDPWD") {
+            continue;
+        }
         cmd.env(k, v);
     }
     for (k, v) in env {
+        if is_blocked_client_env_key(k) {
+            continue;
+        }
         cmd.env(k, v);
     }
+    cmd.env("PWD", cwd);
+    cmd.env_remove("OLDPWD");
     cmd
 }
 
@@ -737,6 +1269,7 @@ fn record_exit_status(
 ) {
     let mut st = shared.lock().expect("pty lock");
     st.exited = true;
+    st.exited_at = Some(Instant::now());
     if let Some(s) = status {
         st.exit_code = s.code();
         #[cfg(unix)]
@@ -887,13 +1420,15 @@ mod tests {
                 80,
                 24,
                 &HashMap::new(),
+                Some(dir.path().display().to_string()),
+                vec![],
+                None,
             )
             .await
             .expect("spawn remote pty");
 
         let (code, _sig) = mgr.wait_for_exit(pty_id, Some(5000)).await.expect("wait");
         assert_eq!(code, Some(0));
-        // Brief yield so PTY reader drains final bytes
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let snap = mgr.output(pty_id).await.expect("output");
         assert!(
@@ -902,5 +1437,229 @@ mod tests {
             snap.output
         );
         mgr.release(pty_id).await.expect("release");
+    }
+
+    #[tokio::test]
+    async fn remote_pty_confines_cwd_to_workspace() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let sub = ws.join("sub");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mgr = RemotePtyManager::new();
+        let ws_str = ws.display().to_string();
+
+        // Escape attempts must be rejected
+        let err = mgr
+            .spawn(
+                "../outside".into(),
+                "pwd".into(),
+                vec![],
+                vec![],
+                80,
+                24,
+                &HashMap::new(),
+                Some(ws_str.clone()),
+                vec![],
+                None,
+            )
+            .await
+            .expect_err("must block cwd escape");
+        assert_eq!(err.code, WireErrorCode::WorkspaceBoundaryViolation);
+
+        // Relative subdir inside workspace must succeed
+        let pty_id = mgr
+            .spawn(
+                "sub".into(),
+                "pwd".into(),
+                vec![],
+                vec![],
+                80,
+                24,
+                &HashMap::new(),
+                Some(ws_str),
+                vec![],
+                None,
+            )
+            .await
+            .expect("relative subdir succeeds");
+        let (code, _) = mgr.wait_for_exit(pty_id, Some(5000)).await.unwrap();
+        assert_eq!(code, Some(0));
+        let snap = mgr.output(pty_id).await.unwrap();
+        let canon_sub = std::fs::canonicalize(&sub).unwrap();
+        assert!(
+            snap.output.contains(&canon_sub.display().to_string()),
+            "expected canon subdir {} in {:?}",
+            canon_sub.display(),
+            snap.output
+        );
+        mgr.release(pty_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_pty_sets_pwd_and_strips_laptop_env_and_runs_metachars() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+
+        let mut base_env = HashMap::new();
+        base_env.insert("PWD".into(), "/wrong/daemon/home".into());
+        base_env.insert("HOME".into(), "/remote/home".into());
+        if let Ok(sys_path) = std::env::var("PATH") {
+            base_env.insert("PATH".into(), sys_path);
+        }
+
+        let client_env = vec![
+            ("PATH".into(), "/Users/alice/fake/homebrew".into()),
+            ("HOME".into(), "/Users/alice".into()),
+            ("PWD".into(), "/Users/alice/laptop-project".into()),
+            ("CUSTOM_TELEPORT_VAR".into(), "ok-42".into()),
+        ];
+
+        let mgr = RemotePtyManager::new();
+        // Also test single-token shell expression with pipe (no spaces!)
+        let pty_id = mgr
+            .spawn(
+                ws.display().to_string(),
+                "printf \"$PWD|$HOME|$CUSTOM_TELEPORT_VAR\"|cat".into(),
+                vec![],
+                client_env,
+                80,
+                24,
+                &base_env,
+                Some(ws.display().to_string()),
+                vec![],
+                None,
+            )
+            .await
+            .expect("spawn metachar command");
+        let (code, _) = mgr.wait_for_exit(pty_id, Some(5000)).await.unwrap();
+        assert_eq!(code, Some(0));
+        let snap = mgr.output(pty_id).await.unwrap();
+        let expected = format!("{}|/remote/home|ok-42", canon_ws.display());
+        assert!(
+            snap.output.contains(&expected),
+            "expected `{expected}` in {:?}",
+            snap.output
+        );
+        mgr.release(pty_id).await.unwrap();
+
+        // Also test single-token pipe with zero spaces at all
+        let pty2 = mgr
+            .spawn(
+                ws.display().to_string(),
+                "echo|wc".into(),
+                vec![],
+                vec![],
+                80,
+                24,
+                &base_env,
+                Some(ws.display().to_string()),
+                vec![],
+                None,
+            )
+            .await
+            .expect("spawn zero-space pipe");
+        let (code2, _) = mgr.wait_for_exit(pty2, Some(5000)).await.unwrap();
+        assert_eq!(code2, Some(0));
+        mgr.release(pty2).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_pty_releases_client_owned_entries_on_disconnect() {
+        let dir = tempdir().unwrap();
+        let mgr = RemotePtyManager::new();
+        let client_a = Uuid::new_v4();
+        let client_b = Uuid::new_v4();
+        let pty_a = mgr
+            .spawn(
+                dir.path().display().to_string(),
+                "sleep".into(),
+                vec!["30".into()],
+                vec![],
+                80,
+                24,
+                &HashMap::new(),
+                None,
+                vec![],
+                Some(client_a),
+            )
+            .await
+            .unwrap();
+        let pty_b = mgr
+            .spawn(
+                dir.path().display().to_string(),
+                "echo".into(),
+                vec!["stay".into()],
+                vec![],
+                80,
+                24,
+                &HashMap::new(),
+                None,
+                vec![],
+                Some(client_b),
+            )
+            .await
+            .unwrap();
+
+        mgr.release_for_client(client_a).await;
+        assert!(mgr.output(pty_a).await.is_err());
+        assert!(mgr.output(pty_b).await.is_ok());
+        mgr.release(pty_b).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_fs_read_bounds_offset_and_limit_and_grep_confines() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/a.rs"), "alpha\nbeta needle\ngamma\n").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "secret needle\n").unwrap();
+
+        let (slice, truncated) = remote_fs_read(
+            ws.display().to_string(),
+            "src/a.rs".into(),
+            Some(6),
+            Some(4),
+            vec![],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(slice, b"beta");
+        assert!(truncated);
+
+        let (matches, grep_trunc) = remote_fs_grep(
+            ws.display().to_string(),
+            None,
+            "needle".into(),
+            Some("*.rs".into()),
+            false,
+            10,
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert!(!grep_trunc);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].path, "src/a.rs");
+        assert_eq!(matches[0].line, 2);
+        assert!(matches[0].text.contains("beta needle"));
+
+        let err = remote_fs_grep(
+            ws.display().to_string(),
+            Some("../outside.txt".into()),
+            "needle".into(),
+            None,
+            false,
+            10,
+            vec![],
+        )
+        .await
+        .expect_err("grep must reject escape path");
+        assert_eq!(err.code, WireErrorCode::WorkspaceBoundaryViolation);
     }
 }

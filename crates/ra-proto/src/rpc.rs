@@ -501,6 +501,33 @@ pub enum DaemonRequest {
         #[serde(default)]
         include_snapshots: bool,
     },
+    /// Search file contents inside a remote workspace path without requiring a daemon session.
+    RemoteFsGrep {
+        workspace: String,
+        #[serde(default)]
+        path: Option<String>,
+        pattern: String,
+        #[serde(default)]
+        glob: Option<String>,
+        #[serde(default)]
+        case_insensitive: bool,
+        #[serde(default)]
+        max_matches: usize,
+        #[serde(default)]
+        additional_directories: Vec<String>,
+    },
+    /// Spawn a workspace-confined remote PTY process inside `workspace` (+ `additional_directories`).
+    RemotePtySpawnConfined {
+        workspace: String,
+        cwd: String,
+        command: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        cols: u16,
+        rows: u16,
+        #[serde(default)]
+        additional_directories: Vec<String>,
+    },
 }
 
 /// Metadata for a shadow-Git workspace checkpoint captured before an agent turn.
@@ -552,6 +579,14 @@ pub struct RemoteFileMatch {
     pub score: i32,
     #[serde(default)]
     pub indices: Option<Vec<usize>>,
+}
+
+/// Content search match returned by `RemoteFsGrep` inside a remote workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteGrepMatch {
+    pub path: String,
+    pub line: u32,
+    pub text: String,
 }
 
 /// Per-file diff entry returned by `WorkspaceGitDiff`.
@@ -668,6 +703,10 @@ pub enum DaemonResponse {
     CheckpointRestored(CheckpointRestoreResult),
     CheckpointForked(CheckpointForkResult),
     PruneReport(PruneReport),
+    RemoteFsGrepResult {
+        matches: Vec<RemoteGrepMatch>,
+        truncated: bool,
+    },
 }
 
 /// Host and daemon health metadata returned on hello or status RPC.
