@@ -1999,7 +1999,9 @@ fn handle_local_sessions_list(
         return Ok(());
     }
     for s in list {
-        let short = &s.session_id.to_string()[..8];
+        let sid = Uuid::parse_str(&s.session_id.to_string()).unwrap_or_default();
+        let sid_str = sid.to_string();
+        let short = &sid_str[..8];
         let ts = crate::teleport_history::format_utc_iso(s.created_at_ms);
         let status = s.exit_reason.as_deref().unwrap_or("unfinalized");
         let preview = s
@@ -2008,8 +2010,8 @@ fn handle_local_sessions_list(
             .map(|p| format!("  \"{p}\""))
             .unwrap_or_default();
         println!(
-            "{} ({short})  {:<8}  {:<12}  {:<18}  {:>2}t  {:<18}  {}{}",
-            s.session_id, s.mode, s.agent_id, s.host_alias, s.turn_count, ts, status, preview
+            "{sid} ({short})  {:<8}  {:<12}  {:<18}  {:>2}t  {:<18}  {}{}",
+            s.mode, s.agent_id, s.host_alias, s.turn_count, ts, status, preview
         );
     }
     Ok(())
