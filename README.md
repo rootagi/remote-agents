@@ -145,11 +145,11 @@ Global flags available before or after subcommands: `--json`, `--config <PATH>`,
 | **Hosts & Context** | `hosts` / `host add <ALIAS> <DEST>` / `host remove <ALIAS>` | Discover `~/.ssh/config` aliases and manage `[hosts.<alias>]` entries. |
 | | `agent [NAME]` / `agent install <NAME>` / `agents [--host HOST]` | Select active agent, install remote agent runtimes, or probe capabilities & auth. |
 | | `connect [HOST]` / `workspace [PATH]` / `disconnect` | View or set sticky profile context (`context.toml`). |
-| **Sessions** | `run <AGENT> <HOST> [PATH]` / `start` | Launch a session (`--teleport`, `--auth-mode`, `--worktree`, `--branch`, `--prompt`, `--attach-file`, `--permission`, `--native-codex`, `-y/--yes`). |
-| | `status [--host HOST]` / `sessions [--host HOST] [--all]` | Show active context/daemon status or list remote sessions. |
-| | `sessions prune [--older-than-days N] [--keep N] [--max-events N]` | Prune inactive sessions, trim SQLite event logs, reclaim shadow-Git snapshot stores, and `VACUUM`. |
+| **Sessions** | `run <AGENT> <HOST> [PATH]` / `start` | Launch a session (`--teleport`, `--no-save-history`, `--save-history-dir`, `--auth-mode`, `--worktree`, `--branch`, `--prompt`, `--attach-file`, `--permission`, `--native-codex`, `-y/--yes`). |
+| | `status [--host HOST]` / `sessions [--host HOST] [--all] [--local]` | Show active context/daemon status, list remote sessions, or list locally saved `--teleport`/`mesh` transcripts (`--local`). |
+| | `sessions prune [--older-than-days N] [--keep N] [--max-events N] [--local]` | Prune inactive remote sessions/SQLite/snapshots (or local `--teleport`/`mesh` transcripts with `--local`). |
 | | `attach <ID>` / `resume <ID>` | Reattach to an existing session (`--readonly`, `--takeover`, `--prompt`, `--attach-file`). |
-| | `session stop <ID>` / `session takeover <ID>` | Stop a remote session or reclaim single-writer controller lock. |
+| | `session stop <ID>` / `session takeover <ID>` / `session export <ID>` | Stop a remote session, reclaim single-writer controller lock, or export a local `--teleport`/`mesh` transcript to Markdown. |
 | **Time-Travel** | `session checkpoints <ID>` / `session undo <ID>` / `session rewind <ID> <TURN>` / `session fork <ID> <TURN>` | List shadow-Git pre-turn checkpoints, revert last turn, rewind to any turn, or fork a turn into a new remote Git worktree. |
 | **2.0 Workflows** | `mesh <AGENT> --mount <SPEC>...` | Run one agent across localhost + multiple SSH hosts (`--mount local:.`, `--mount api:host:/path`). |
 | | `race <HOST> [PATH] --agents <A,B> --prompt <TEXT>` | Compete multiple agents in isolated worktrees with `--verify`, `--repair-turns`, `--pick`, and `--auto-apply-winner`. |

@@ -24,6 +24,9 @@ use uuid::Uuid;
 
 use crate::client::{DaemonClient, TcpTunnelHandle};
 use crate::mesh::MeshRouter;
+use crate::teleport_history::{
+    TeleportHistoryRecorder, current_unix_ms as now_ms, should_suppress_prompt_echo,
+};
 
 /// Backing topology for `LocalAcpTuiTransport` (`--teleport` vs Multi-Host `mesh`).
 pub enum LocalTransportBacking {
@@ -77,6 +80,7 @@ impl LocalAcpTuiTransport {
         bridge: Option<SshBridgeProcess>,
         host_alias: String,
         remote_workspace: String,
+        history: Option<Arc<TeleportHistoryRecorder>>,
     ) -> Result<(Self, Vec<SequencedEvent>)> {
         let display_workspace = remote_workspace.clone();
         let backing = LocalTransportBacking::Teleport {
@@ -95,11 +99,13 @@ impl LocalAcpTuiTransport {
             agent_ev_rx,
             shadow_dir,
             backing,
+            history,
         )
     }
 
     /// Construct a `LocalAcpTuiTransport` for a Multi-Host `mesh` session along with its
     /// initial welcome/config events for `RemoteTuiConfig::initial_events`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_mesh(
         cfg: AppConfig,
         session_id: Uuid,
@@ -108,6 +114,7 @@ impl LocalAcpTuiTransport {
         agent_ev_rx: mpsc::UnboundedReceiver<NormalizedSessionEvent>,
         shadow_dir: tempfile::TempDir,
         router: Arc<MeshRouter>,
+        history: Option<Arc<TeleportHistoryRecorder>>,
     ) -> Result<(Self, Vec<SequencedEvent>)> {
         let display_workspace = router.primary_workspace();
         let backing = LocalTransportBacking::Mesh {
@@ -123,6 +130,7 @@ impl LocalAcpTuiTransport {
             agent_ev_rx,
             shadow_dir,
             backing,
+            history,
         )
     }
 
@@ -136,6 +144,7 @@ impl LocalAcpTuiTransport {
         mut agent_ev_rx: mpsc::UnboundedReceiver<NormalizedSessionEvent>,
         shadow_dir: tempfile::TempDir,
         backing: LocalTransportBacking,
+        history: Option<Arc<TeleportHistoryRecorder>>,
     ) -> Result<(Self, Vec<SequencedEvent>)> {
         let attachment_dir = tempfile::Builder::new()
             .prefix("ra-local-attachments-")
@@ -193,6 +202,12 @@ impl LocalAcpTuiTransport {
             Arc::new(Mutex::new(VecDeque::new()));
         let echoes_for_pump = Arc::clone(&pending_prompt_echoes);
 
+        if let Some(ref rec) = history {
+            for ev in &initial_events {
+                rec.record_event(ev);
+            }
+        }
+
         let pump_task = tokio::spawn(async move {
             let mut next_seq = seq;
             loop {
@@ -225,6 +240,9 @@ impl LocalAcpTuiTransport {
                             timestamp_ms: now_ms(),
                             event: ev,
                         };
+                        if let Some(ref rec) = history {
+                            rec.record_event(&wrapped);
+                        }
                         if sequenced_tx.send(wrapped).is_err() {
                             break;
                         }
@@ -248,6 +266,9 @@ impl LocalAcpTuiTransport {
                             timestamp_ms: now_ms(),
                             event: ev,
                         };
+                        if let Some(ref rec) = history {
+                            rec.record_event(&wrapped);
+                        }
                         if sequenced_tx.send(wrapped).is_err() {
                             break;
                         }
@@ -760,24 +781,6 @@ impl RemoteTuiTransport for LocalAcpTuiTransport {
     }
 }
 
-fn should_suppress_prompt_echo(echoes: &mut VecDeque<String>, incoming: &str) -> bool {
-    if let Some(front) = echoes.front_mut() {
-        if *front == incoming || front.trim() == incoming.trim() {
-            echoes.pop_front();
-            return true;
-        }
-        if let Some(rest) = front.strip_prefix(incoming) {
-            if rest.is_empty() {
-                echoes.pop_front();
-            } else {
-                *front = rest.to_string();
-            }
-            return true;
-        }
-    }
-    false
-}
-
 async fn fetch_teleport_git_diff(
     client: &DaemonClient,
     remote_workspace: &str,
@@ -937,13 +940,6 @@ fn extract_git_diff_path(rest: &str) -> String {
         .trim_start_matches("b/")
         .trim_matches('"')
         .to_string()
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

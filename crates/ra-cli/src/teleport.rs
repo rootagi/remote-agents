@@ -11,7 +11,7 @@ use ra_config::{AgentCatalogEntry, AppConfig, TeleportShadowConfigKind, Teleport
 use ra_proto::{
     AcpProtocolPreference, DaemonRequest, DaemonResponse, NormalizedSessionEvent,
     PermissionDecision, PermissionMode, PermissionOptionKindLite, PermissionOptionSummary,
-    SequencedEvent, SshBackendKind, WorktreeSpec,
+    SshBackendKind, WorktreeSpec,
 };
 use serde_json::{Value, json};
 use std::future::Future;
@@ -728,6 +728,8 @@ pub struct TeleportRunParams {
     pub inline_mode: bool,
     pub ssh_backend: SshBackendKind,
     pub config_path: Option<PathBuf>,
+    pub save_history: bool,
+    pub history_dir: PathBuf,
 }
 
 /// Run a `--teleport` session: spawns the agent locally on the main computer (reusing local binary,
@@ -945,6 +947,23 @@ pub async fn run_teleport_session(
         })?;
     let handle = Arc::new(handle);
     let teleport_sid = Uuid::now_v7();
+    let recorder = crate::teleport_history::open_optional(
+        params.save_history,
+        crate::teleport_history::TeleportHistoryParams {
+            dir: params.history_dir,
+            mode: crate::teleport_history::LocalSessionMode::Teleport,
+            session_id: teleport_sid,
+            upstream_session_id: Some(handle.upstream_session_id.clone()),
+            agent_id: params.agent.id.clone(),
+            host_alias: params.host_alias.clone(),
+            remote_hostname: remote_ctx.remote_hostname.clone(),
+            workspace: effective_cwd.clone(),
+            git_branch: active_branch.clone(),
+            worktree: params.worktree.clone(),
+        },
+        params.json_mode,
+        "teleport",
+    );
 
     // Verify whether the agent completed the `remote-workspace` MCP handshake (short grace window).
     if !bridge_telemetry.is_mcp_initialized() {
@@ -994,6 +1013,7 @@ pub async fn run_teleport_session(
                 Some(bridge),
                 params.host_alias,
                 effective_cwd,
+                recorder.clone(),
             )?;
 
         let config = ra_tui::bridge::RemoteTuiConfig {
@@ -1015,6 +1035,17 @@ pub async fn run_teleport_session(
         if let Ok(owned) = Arc::try_unwrap(handle) {
             owned.close().await;
         }
+        let exit_reason = if tui_result.is_ok() {
+            "user_exit"
+        } else {
+            "error"
+        };
+        crate::teleport_history::finalize_and_report(
+            recorder.as_deref(),
+            exit_reason,
+            params.json_mode,
+            "teleport",
+        );
         return tui_result;
     }
 
@@ -1041,20 +1072,19 @@ pub async fn run_teleport_session(
         None
     };
 
+    let emitter = Arc::new(crate::teleport_history::PlainHistoryEmitter::new(
+        recorder.clone(),
+    ));
     let handle_ev = Arc::downgrade(&handle);
     let json_mode = params.json_mode;
     let batch_mode = params.batch;
     let perm_slot_ev = Arc::clone(&pending_perm_slot);
+    let emitter_ev = Arc::clone(&emitter);
     let ev_task = tokio::spawn(async move {
-        let mut seq = 0_u64;
         while let Some(ev) = ev_rx.recv().await {
-            seq += 1;
-            let wrapped = SequencedEvent {
-                session_id: teleport_sid,
-                seq,
-                timestamp_ms: 0,
-                event: ev.clone(),
-            };
+            let wrapped = emitter_ev
+                .wrap_and_record_agent_event(teleport_sid, ev.clone())
+                .await;
             render_event(&wrapped, json_mode);
             if let NormalizedSessionEvent::PermissionRequested {
                 approval_id,
@@ -1087,35 +1117,63 @@ pub async fn run_teleport_session(
     };
 
     let mut one_shot_stop: Option<String> = None;
+    let mut one_shot_err: Option<anyhow::Error> = None;
+    let exit_reason;
     let mut first_turn_checked = false;
     if let Some(prompt_text) = params.one_shot_prompt {
         let atts = std::mem::take(&mut staged_attachments);
-        let stop_reason = if atts.is_empty() {
-            handle.send_prompt(prompt_text).await?
+        emitter.record_user_prompt(&prompt_text).await;
+        let res = if atts.is_empty() {
+            handle.send_prompt(prompt_text).await
         } else {
-            handle
-                .send_prompt_with_attachments(prompt_text, atts)
-                .await?
+            handle.send_prompt_with_attachments(prompt_text, atts).await
         };
-        one_shot_stop = Some(stop_reason);
-        warn_if_no_remote_calls(
-            &params.agent.id,
-            &bridge_telemetry,
-            handle.blocked_local_tool_count(),
-            params.json_mode,
-        );
+        match res {
+            Ok(stop_reason) => {
+                emitter.record_turn_completed(&stop_reason).await;
+                one_shot_stop = Some(stop_reason);
+                exit_reason = "one_shot_completed";
+                warn_if_no_remote_calls(
+                    &params.agent.id,
+                    &bridge_telemetry,
+                    handle.blocked_local_tool_count(),
+                    params.json_mode,
+                );
+            }
+            Err(err) => {
+                emitter.record_error_notice(&err.to_string()).await;
+                exit_reason = "error";
+                one_shot_err = Some(err.into());
+            }
+        }
     } else {
         if !params.json_mode {
             println!(
                 "[teleport] interactive mode ready (type prompts, `/quit` to exit; closing laptop pauses teleported turns)"
             );
         }
-        while let Some(line) = prompt_line_rx.recv().await {
+        loop {
+            let next_line = tokio::select! {
+                line_opt = prompt_line_rx.recv() => line_opt,
+                sig = tokio::signal::ctrl_c() => {
+                    if sig.is_ok() {
+                        exit_reason = "interrupted";
+                        handle.cancel();
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let Some(line) = next_line else {
+                exit_reason = "eof";
+                break;
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if trimmed == "/quit" || trimmed == "/exit" || trimmed == "/detach" {
+                exit_reason = "user_exit";
                 break;
             }
             if trimmed == "/cancel" {
@@ -1123,6 +1181,7 @@ pub async fn run_teleport_session(
                 continue;
             }
             let atts = std::mem::take(&mut staged_attachments);
+            emitter.record_user_prompt(trimmed).await;
             let res = if atts.is_empty() {
                 handle.send_prompt(trimmed.to_string()).await
             } else {
@@ -1133,6 +1192,7 @@ pub async fn run_teleport_session(
             match res {
                 Ok(reason) => {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    emitter.record_turn_completed(&reason).await;
                     if !params.json_mode {
                         println!("\n[teleport] turn completed ({reason})");
                     }
@@ -1146,7 +1206,10 @@ pub async fn run_teleport_session(
                         );
                     }
                 }
-                Err(err) => eprintln!("[teleport] prompt error: {err}"),
+                Err(err) => {
+                    emitter.record_error_notice(&err.to_string()).await;
+                    eprintln!("[teleport] prompt error: {err}");
+                }
             }
         }
     }
@@ -1161,6 +1224,15 @@ pub async fn run_teleport_session(
         && !params.json_mode
     {
         println!("\n[teleport] turn completed ({stop_reason})");
+    }
+    crate::teleport_history::finalize_and_report(
+        recorder.as_deref(),
+        exit_reason,
+        params.json_mode,
+        "teleport",
+    );
+    if let Some(err) = one_shot_err {
+        return Err(err);
     }
     Ok(())
 }

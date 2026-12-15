@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use ra_acp::{AcpAgentHandle, AcpLaunchSpec};
 use ra_cli::mesh::MeshRouter;
+use ra_cli::teleport_history::{LocalSessionMode, TeleportHistoryParams, TeleportHistoryRecorder};
 use ra_cli::tui::local_agent_transport::LocalAcpTuiTransport;
 use ra_config::AppConfig;
 use ra_proto::{
@@ -360,6 +361,22 @@ async fn local_acp_tui_transport_end_to_end_contract() {
     );
     let expected_ws = router.primary_workspace();
     let session_id = Uuid::now_v7();
+    let history_dir = tempfile::tempdir().expect("history tempdir");
+    let recorder = Arc::new(
+        TeleportHistoryRecorder::open(TeleportHistoryParams {
+            dir: history_dir.path().to_path_buf(),
+            mode: LocalSessionMode::Mesh,
+            session_id,
+            upstream_session_id: Some(handle.upstream_session_id.clone()),
+            agent_id: "mock-codex".into(),
+            host_alias: "app@local".into(),
+            remote_hostname: None,
+            workspace: expected_ws.clone(),
+            git_branch: None,
+            worktree: None,
+        })
+        .expect("open history recorder"),
+    );
 
     let (mut transport, initial_events) = LocalAcpTuiTransport::new_mesh(
         AppConfig::default(),
@@ -369,6 +386,7 @@ async fn local_acp_tui_transport_end_to_end_contract() {
         ev_rx,
         shadow_dir,
         router,
+        Some(Arc::clone(&recorder)),
     )
     .expect("construct LocalAcpTuiTransport");
 
@@ -636,4 +654,17 @@ async fn local_acp_tui_transport_end_to_end_contract() {
     if let Ok(owned) = Arc::try_unwrap(handle) {
         owned.close().await;
     }
+
+    let saved = recorder
+        .finalize("user_exit")
+        .expect("finalize history recorder")
+        .expect("non-empty transcript must be saved");
+    let md = std::fs::read_to_string(&saved.markdown_path).expect("read saved markdown");
+    assert_eq!(
+        md.matches("hello local tui").count(),
+        2,
+        "expected prompt + echo response once each (no duplicate user echo):\n{md}"
+    );
+    assert!(md.contains("perm_result=allow_once"));
+    assert!(md.contains("Cancelled"));
 }
