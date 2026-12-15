@@ -93,6 +93,10 @@ execution_mode = "remote"
 auto_forward_ports = false
 # Enable fullscreen TUI by default on interactive TTYs (override with --no-tui / --json)
 tui = false
+# Automatically persist local `--teleport` and `mesh` session transcripts on the main host (`~/.local/state/remote-agents/teleport-sessions/`)
+teleport_save_history = true
+# Optional override directory for saved `--teleport` and `mesh` transcripts (supports `~/`)
+# teleport_history_dir = "~/Documents/remote-agent-transcripts"
 # Maximum historical events replayed when attaching (config schema field; daemon runtime currently replays full tail unless capped)
 attach_replay_limit = 500
 

@@ -4080,7 +4080,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "ra-acp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-client-protocol",
  "futures",
@@ -4099,7 +4099,7 @@ dependencies = [
 
 [[package]]
 name = "ra-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -4136,7 +4136,7 @@ dependencies = [
 
 [[package]]
 name = "ra-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "directories",
  "keyring",
@@ -4154,7 +4154,7 @@ dependencies = [
 
 [[package]]
 name = "ra-daemon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4184,7 +4184,7 @@ dependencies = [
 
 [[package]]
 name = "ra-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "postcard",
@@ -4198,7 +4198,7 @@ dependencies = [
 
 [[package]]
 name = "ra-ssh"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "proptest",
@@ -4217,7 +4217,7 @@ dependencies = [
 
 [[package]]
 name = "ra-tui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ansi-to-tui",
  "anyhow",

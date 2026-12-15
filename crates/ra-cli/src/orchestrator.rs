@@ -295,6 +295,8 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 native_codex: args.native_codex,
                 yes: args.yes,
                 teleport: args.teleport,
+                no_save_history: args.no_save_history,
+                save_history_dir: args.save_history_dir,
                 prompt: args.prompt,
             };
             Box::pin(run_start_flow(
@@ -322,40 +324,52 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&ctx)?);
             }
         }
-        Commands::Sessions { host, all, action } => {
+        Commands::Sessions {
+            host,
+            all,
+            local,
+            action,
+        } => {
             if let Some(SessionsAction::Prune {
                 host: prune_host,
+                local: prune_local,
                 older_than_days,
                 keep,
                 max_events,
                 skip_snapshots,
             }) = action
             {
-                let target_host = prune_host
-                    .or(host)
-                    .or_else(|| ctx.host.clone())
-                    .context("no active host; pass --host")?;
-                let (client, _bridge) =
-                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
-                let resp = client
-                    .request(DaemonRequest::SessionPrune {
-                        max_age_days: older_than_days,
-                        keep_latest: keep,
-                        max_events_per_session: max_events,
-                        include_snapshots: !skip_snapshots,
-                    })
-                    .await?;
-                if cli.json {
-                    print_response(&resp, true)?;
-                } else if let DaemonResponse::PruneReport(r) = resp {
-                    println!(
-                        "Pruned `{target_host}`: {} sessions, {} events, {} snapshots ({} bytes reclaimed)",
-                        r.sessions_deleted,
-                        r.events_deleted,
-                        r.snapshots_deleted,
-                        r.reclaimed_bytes
-                    );
+                if local || prune_local {
+                    handle_local_sessions_prune(&cfg, &paths, older_than_days, keep, cli.json)?;
+                } else {
+                    let target_host = prune_host
+                        .or(host)
+                        .or_else(|| ctx.host.clone())
+                        .context("no active host; pass --host")?;
+                    let (client, _bridge) =
+                        connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                    let resp = client
+                        .request(DaemonRequest::SessionPrune {
+                            max_age_days: older_than_days,
+                            keep_latest: keep,
+                            max_events_per_session: max_events,
+                            include_snapshots: !skip_snapshots,
+                        })
+                        .await?;
+                    if cli.json {
+                        print_response(&resp, true)?;
+                    } else if let DaemonResponse::PruneReport(r) = resp {
+                        println!(
+                            "Pruned `{target_host}`: {} sessions, {} events, {} snapshots ({} bytes reclaimed)",
+                            r.sessions_deleted,
+                            r.events_deleted,
+                            r.snapshots_deleted,
+                            r.reclaimed_bytes
+                        );
+                    }
                 }
+            } else if local {
+                handle_local_sessions_list(&cfg, &paths, host.as_deref(), cli.json)?;
             } else {
                 let target_host = host
                     .or_else(|| ctx.host.clone())
@@ -616,36 +630,44 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                     );
                 }
             }
+            SessionAction::Export { session_id, output } => {
+                handle_local_session_export(&cfg, &paths, &session_id, output, cli.json)?;
+            }
             SessionAction::Prune {
                 host,
+                local,
                 older_than_days,
                 keep,
                 max_events,
                 skip_snapshots,
             } => {
-                let target_host = host
-                    .or_else(|| ctx.host.clone())
-                    .context("no active host; pass --host")?;
-                let (client, _bridge) =
-                    connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
-                let resp = client
-                    .request(DaemonRequest::SessionPrune {
-                        max_age_days: older_than_days,
-                        keep_latest: keep,
-                        max_events_per_session: max_events,
-                        include_snapshots: !skip_snapshots,
-                    })
-                    .await?;
-                if cli.json {
-                    print_response(&resp, true)?;
-                } else if let DaemonResponse::PruneReport(r) = resp {
-                    println!(
-                        "Pruned `{target_host}`: {} sessions, {} events, {} snapshots ({} bytes reclaimed)",
-                        r.sessions_deleted,
-                        r.events_deleted,
-                        r.snapshots_deleted,
-                        r.reclaimed_bytes
-                    );
+                if local {
+                    handle_local_sessions_prune(&cfg, &paths, older_than_days, keep, cli.json)?;
+                } else {
+                    let target_host = host
+                        .or_else(|| ctx.host.clone())
+                        .context("no active host; pass --host")?;
+                    let (client, _bridge) =
+                        connect_host_daemon(&cfg, &target_host, cli.batch, ssh_backend).await?;
+                    let resp = client
+                        .request(DaemonRequest::SessionPrune {
+                            max_age_days: older_than_days,
+                            keep_latest: keep,
+                            max_events_per_session: max_events,
+                            include_snapshots: !skip_snapshots,
+                        })
+                        .await?;
+                    if cli.json {
+                        print_response(&resp, true)?;
+                    } else if let DaemonResponse::PruneReport(r) = resp {
+                        println!(
+                            "Pruned `{target_host}`: {} sessions, {} events, {} snapshots ({} bytes reclaimed)",
+                            r.sessions_deleted,
+                            r.events_deleted,
+                            r.snapshots_deleted,
+                            r.reclaimed_bytes
+                        );
+                    }
                 }
             }
         },
@@ -944,6 +966,12 @@ pub async fn execute(cli: Cli) -> anyhow::Result<()> {
                     inline_mode: cli.inline,
                     ssh_backend,
                     config_path: cli.config.clone(),
+                    save_history: cfg.defaults.teleport_save_history && !args.no_save_history,
+                    history_dir: crate::teleport_history::resolve_teleport_history_dir(
+                        &cfg,
+                        &paths,
+                        args.save_history_dir.as_deref(),
+                    ),
                 },
             ))
             .await?;
@@ -1123,6 +1151,12 @@ async fn run_start_flow(
                 inline_mode,
                 ssh_backend,
                 config_path,
+                save_history: cfg.defaults.teleport_save_history && !args.no_save_history,
+                history_dir: crate::teleport_history::resolve_teleport_history_dir(
+                    cfg,
+                    paths,
+                    args.save_history_dir.as_deref(),
+                ),
             },
         )
         .await;
@@ -1943,6 +1977,137 @@ pub fn reconnect_backoff_ms(attempt: u32, jitter_seed: u64) -> u64 {
     let pct_offset = (jitter_seed % 41) as i64 - 20; // [-20%, +20%]
     let delta = (base_ms as i64 * pct_offset) / 100;
     (base_ms as i64 + delta).max(200) as u64
+}
+
+fn handle_local_sessions_list(
+    cfg: &AppConfig,
+    paths: &AppPaths,
+    host_filter: Option<&str>,
+    json_mode: bool,
+) -> anyhow::Result<()> {
+    let dir = crate::teleport_history::resolve_teleport_history_dir(cfg, paths, None);
+    let list = crate::teleport_history::list_local_teleport_sessions(&dir, host_filter)?;
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    if list.is_empty() {
+        println!(
+            "No local `--teleport` or `mesh` transcripts found in {}.",
+            dir.display()
+        );
+        return Ok(());
+    }
+    for s in list {
+        let sid = Uuid::parse_str(&s.session_id.to_string()).unwrap_or_default();
+        let sid_str = sid.to_string();
+        let short = &sid_str[..8];
+        let ts = crate::teleport_history::format_utc_iso(s.created_at_ms);
+        let status = s.exit_reason.as_deref().unwrap_or("unfinalized");
+        let preview = s
+            .prompt_preview
+            .as_deref()
+            .map(|p| format!("  \"{p}\""))
+            .unwrap_or_default();
+        println!(
+            "{sid} ({short})  {:<8}  {:<12}  {:<18}  {:>2}t  {:<18}  {}{}",
+            s.mode, s.agent_id, s.host_alias, s.turn_count, ts, status, preview
+        );
+    }
+    Ok(())
+}
+
+fn handle_local_sessions_prune(
+    cfg: &AppConfig,
+    paths: &AppPaths,
+    older_than_days: Option<u32>,
+    keep_latest: Option<usize>,
+    json_mode: bool,
+) -> anyhow::Result<()> {
+    let dir = crate::teleport_history::resolve_teleport_history_dir(cfg, paths, None);
+    let report =
+        crate::teleport_history::prune_local_teleport_sessions(&dir, older_than_days, keep_latest)?;
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Pruned local transcripts in {}: {} sessions ({} files, {} bytes reclaimed)",
+            dir.display(),
+            report.sessions_deleted,
+            report.files_deleted,
+            report.reclaimed_bytes
+        );
+    }
+    Ok(())
+}
+
+fn handle_local_session_export(
+    cfg: &AppConfig,
+    paths: &AppPaths,
+    session_id: &str,
+    output: Option<PathBuf>,
+    json_mode: bool,
+) -> anyhow::Result<()> {
+    let dir = crate::teleport_history::resolve_teleport_history_dir(cfg, paths, None);
+    let jsonl_path = crate::teleport_history::find_local_teleport_session(&dir, session_id)?;
+    let markdown = crate::teleport_history::render_jsonl_file_to_markdown(&jsonl_path)?;
+
+    let write_stdout = output
+        .as_deref()
+        .is_some_and(|p| p == std::path::Path::new("-"));
+    if write_stdout {
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "session_id": session_id,
+                    "jsonl_path": jsonl_path,
+                    "markdown": markdown,
+                }))?
+            );
+        } else {
+            print!("{markdown}");
+        }
+        return Ok(());
+    }
+
+    let out_path = output.unwrap_or_else(|| {
+        let short: String = session_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(8)
+            .collect();
+        let slug = if short.is_empty() {
+            "session".to_string()
+        } else {
+            short
+        };
+        PathBuf::from(format!("./remote-agents-local-{slug}.md"))
+    });
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&out_path, markdown.as_bytes())?;
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "session_id": session_id,
+                "jsonl_path": jsonl_path,
+                "output_path": out_path,
+                "bytes": markdown.len(),
+            }))?
+        );
+    } else {
+        println!(
+            "Exported local transcript -> {} ({} bytes)",
+            out_path.display(),
+            markdown.len()
+        );
+    }
+    Ok(())
 }
 
 fn print_response(resp: &DaemonResponse, json_mode: bool) -> anyhow::Result<()> {

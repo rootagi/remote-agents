@@ -6,7 +6,7 @@ use predicates::prelude::*;
 use proptest::prelude::*;
 use ra_cli::cli::{
     AuthAction, AuthModeArg, Cli, Commands, DaemonAction, HostAction, PermissionArg, ProtocolArg,
-    SecretAction, SessionAction, SshBackendArg, WorktreeAction,
+    SecretAction, SessionAction, SessionsAction, SshBackendArg, WorktreeAction,
 };
 use ra_cli::exit_code_for_error;
 use ra_cli::secrets::{InMemorySecretVault, SecretVault, run_secret_command};
@@ -317,6 +317,83 @@ fn cli_parses_secret_worktree_session_daemon_and_host_subcommands() {
             action: AuthAction::Login { .. }
         }
     ));
+
+    let cli = parse_cli(&[
+        "remote-agents",
+        "run",
+        "claude",
+        "dev",
+        "--teleport",
+        "--no-save-history",
+        "--save-history-dir",
+        "/tmp/custom-history",
+    ])
+    .unwrap();
+    match cli.command {
+        Commands::Run(r) => {
+            assert!(r.teleport);
+            assert!(r.no_save_history);
+            assert_eq!(
+                r.save_history_dir,
+                Some(PathBuf::from("/tmp/custom-history"))
+            );
+        }
+        other => panic!("unexpected run command: {other:?}"),
+    }
+
+    let cli = parse_cli(&["remote-agents", "sessions", "--local", "--host", "quest"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Commands::Sessions {
+            local: true,
+            host: Some(ref h),
+            action: None,
+            ..
+        } if h == "quest"
+    ));
+
+    let cli = parse_cli(&[
+        "remote-agents",
+        "sessions",
+        "prune",
+        "--local",
+        "--older-than-days",
+        "7",
+        "--keep",
+        "5",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Commands::Sessions {
+            action: Some(SessionsAction::Prune {
+                local: true,
+                older_than_days: Some(7),
+                keep: Some(5),
+                ..
+            }),
+            ..
+        }
+    ));
+
+    let cli = parse_cli(&[
+        "remote-agents",
+        "session",
+        "export",
+        "01a272a1",
+        "--output",
+        "/tmp/out.md",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.command,
+        Commands::Session {
+            action: SessionAction::Export {
+                ref session_id,
+                output: Some(ref p),
+            }
+        } if session_id == "01a272a1" && p == &PathBuf::from("/tmp/out.md")
+    ));
 }
 
 #[test]
@@ -454,6 +531,103 @@ fn binary_smoke_help_agents_doctor_and_invalid_cli_flags() {
         ])
         .assert()
         .failure();
+}
+
+#[test]
+fn local_sessions_list_export_and_prune_cli_roundtrip() {
+    use ra_cli::teleport_history::{
+        LocalSessionMode, TeleportHistoryParams, TeleportHistoryRecorder,
+    };
+    use ra_proto::{NormalizedSessionEvent, SequencedEvent};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let state_dir = tmp.path().join("state");
+    let history_dir = state_dir.join("remote-agents").join("teleport-sessions");
+
+    let sid = uuid::Uuid::now_v7();
+    let rec = TeleportHistoryRecorder::open(TeleportHistoryParams {
+        dir: history_dir,
+        mode: LocalSessionMode::Teleport,
+        session_id: sid,
+        upstream_session_id: Some("up-cli-1".into()),
+        agent_id: "opencode".into(),
+        host_alias: "quest".into(),
+        remote_hostname: Some("blackarch".into()),
+        workspace: "/home/quest".into(),
+        git_branch: Some("main".into()),
+        worktree: None,
+    })
+    .unwrap();
+    rec.record_event(&SequencedEvent {
+        session_id: sid,
+        seq: 1,
+        timestamp_ms: 1_700_000_000_000,
+        event: NormalizedSessionEvent::UserMessage {
+            text: "List remote files".into(),
+        },
+    });
+    rec.record_event(&SequencedEvent {
+        session_id: sid,
+        seq: 2,
+        timestamp_ms: 1_700_000_001_000,
+        event: NormalizedSessionEvent::MessageChunk {
+            text: "Found Cargo.toml.".into(),
+        },
+    });
+    rec.finalize("user_exit").unwrap();
+
+    Command::cargo_bin("remote-agents")
+        .unwrap()
+        .env("XDG_STATE_HOME", &state_dir)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "sessions",
+            "--local",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(sid.to_string()))
+        .stdout(predicate::str::contains("List remote files"));
+
+    let export_out = tmp.path().join("exported.md");
+    let prefix = &sid.to_string()[..12];
+    Command::cargo_bin("remote-agents")
+        .unwrap()
+        .env("XDG_STATE_HOME", &state_dir)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "session",
+            "export",
+            prefix,
+            "--output",
+            export_out.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let exported_md = std::fs::read_to_string(&export_out).unwrap();
+    assert!(exported_md.contains("List remote files"));
+    assert!(exported_md.contains("Found Cargo.toml."));
+
+    Command::cargo_bin("remote-agents")
+        .unwrap()
+        .env("XDG_STATE_HOME", &state_dir)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "sessions",
+            "prune",
+            "--local",
+            "--keep",
+            "0",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"sessions_deleted\": 1"));
 }
 
 proptest! {

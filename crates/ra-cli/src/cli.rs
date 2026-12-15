@@ -157,12 +157,15 @@ pub enum Commands {
         #[arg(long)]
         host: Option<String>,
     },
-    /// List or prune persistent sessions on a remote host
+    /// List or prune persistent sessions on a remote host (or local `--teleport`/`mesh` transcripts with `--local`)
     Sessions {
         #[arg(long)]
         host: Option<String>,
         #[arg(long)]
         all: bool,
+        /// List or prune locally saved `--teleport` and `mesh` transcripts on this machine
+        #[arg(long)]
+        local: bool,
         #[command(subcommand)]
         action: Option<SessionsAction>,
     },
@@ -369,6 +372,12 @@ pub struct StartArgs {
     /// Run the agent locally on this machine while executing file & terminal tools on the SSH host (zero remote login / zero remote agent install)
     #[arg(long)]
     pub teleport: bool,
+    /// Disable automatic local transcript persistence for `--teleport` sessions
+    #[arg(long)]
+    pub no_save_history: bool,
+    /// Override directory for saved `--teleport` transcripts (default: ~/.local/state/remote-agents/teleport-sessions)
+    #[arg(long)]
+    pub save_history_dir: Option<PathBuf>,
     /// Run a single non-interactive prompt and exit once the turn finishes
     #[arg(short, long)]
     pub prompt: Option<String>,
@@ -405,6 +414,12 @@ pub struct RunArgs {
     /// Run the agent locally on this machine while executing file & terminal tools on the SSH host (zero remote login / zero remote agent install)
     #[arg(long)]
     pub teleport: bool,
+    /// Disable automatic local transcript persistence for `--teleport` sessions
+    #[arg(long)]
+    pub no_save_history: bool,
+    /// Override directory for saved `--teleport` transcripts (default: ~/.local/state/remote-agents/teleport-sessions)
+    #[arg(long)]
+    pub save_history_dir: Option<PathBuf>,
     /// Run a single non-interactive prompt and exit once the turn finishes
     #[arg(short, long)]
     pub prompt: Option<String>,
@@ -461,6 +476,12 @@ pub struct MeshArgs {
     pub permission: Option<PermissionArg>,
     #[arg(long, value_enum)]
     pub protocol: Option<ProtocolArg>,
+    /// Disable automatic local transcript persistence for `mesh` sessions
+    #[arg(long)]
+    pub no_save_history: bool,
+    /// Override directory for saved `mesh` transcripts (default: ~/.local/state/remote-agents/teleport-sessions)
+    #[arg(long)]
+    pub save_history_dir: Option<PathBuf>,
     /// Run a single non-interactive prompt across the mesh and exit
     #[arg(short, long)]
     pub prompt: Option<String>,
@@ -535,6 +556,9 @@ pub enum SessionsAction {
     Prune {
         #[arg(long)]
         host: Option<String>,
+        /// Prune locally saved `--teleport` and `mesh` transcripts on this machine
+        #[arg(long)]
+        local: bool,
         /// Delete inactive sessions older than N days
         #[arg(long)]
         older_than_days: Option<u32>,
@@ -592,10 +616,21 @@ pub enum SessionAction {
         #[arg(long)]
         host: Option<String>,
     },
+    /// Export a locally saved `--teleport` or `mesh` session transcript to Markdown
+    Export {
+        /// Full or prefix UUID of the saved local session
+        session_id: String,
+        /// Output path (`-` for stdout; defaults to `./remote-agents-<host>-<short-id>.md`)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Prune inactive sessions, excess SQLite events, and orphan snapshots
     Prune {
         #[arg(long)]
         host: Option<String>,
+        /// Prune locally saved `--teleport` and `mesh` transcripts on this machine
+        #[arg(long)]
+        local: bool,
         #[arg(long)]
         older_than_days: Option<u32>,
         #[arg(long)]

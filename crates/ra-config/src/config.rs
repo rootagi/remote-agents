@@ -74,6 +74,10 @@ pub struct DefaultsConfig {
     pub execution_mode: ExecutionMode,
     pub auto_forward_ports: bool,
     pub tui: bool,
+    /// Automatically persist local `--teleport` and `mesh` transcripts on the main host.
+    pub teleport_save_history: bool,
+    /// Optional override directory for saved `--teleport` and `mesh` transcripts (supports `~/`).
+    pub teleport_history_dir: Option<String>,
 }
 
 impl Default for DefaultsConfig {
@@ -87,6 +91,8 @@ impl Default for DefaultsConfig {
             execution_mode: ExecutionMode::Remote,
             auto_forward_ports: false,
             tui: false,
+            teleport_save_history: true,
+            teleport_history_dir: None,
         }
     }
 }
@@ -413,5 +419,21 @@ mod tests {
         )
         .expect("parse config with defaults.tui");
         assert!(parsed.defaults.tui);
+        assert!(parsed.defaults.teleport_save_history);
+        assert_eq!(parsed.defaults.teleport_history_dir, None);
+
+        let custom: AppConfig = toml::from_str(
+            r#"
+            [defaults]
+            teleport_save_history = false
+            teleport_history_dir = "~/custom-teleport-logs"
+            "#,
+        )
+        .expect("parse config with teleport history overrides");
+        assert!(!custom.defaults.teleport_save_history);
+        assert_eq!(
+            custom.defaults.teleport_history_dir.as_deref(),
+            Some("~/custom-teleport-logs")
+        );
     }
 }

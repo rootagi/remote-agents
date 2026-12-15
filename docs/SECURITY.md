@@ -46,7 +46,7 @@ See [docs/AUTHENTICATION.md](AUTHENTICATION.md) for setup details.
 ## 3. Remote Daemon, Filesystem & Workspace Confinement
 
 - **Unix socket authentication (`0600` + `SO_PEERCRED`)**: `remote-agentsd` binds its control socket inside a `0700` user runtime/state directory, applies `0600` permissions, and verifies peer UID via `SO_PEERCRED` (`uid == getuid()`).
-- **Private local config/state permissions**: Local `config.toml` and `context*.toml` files are created inside `0700` directories with `0600` permissions where supported.
+- **Private local config/state permissions**: Local `config.toml`, `context*.toml`, and auto-saved `--teleport`/`mesh` transcripts (`~/.local/state/remote-agents/teleport-sessions/`) are created inside `0700` directories with `0600` permissions where supported. Auto-saved transcripts remain strictly on the main computer (never written to the SSH host), exclude `IdentityBundleRefreshed`, and can be disabled per-run via `--no-save-history` or globally via `defaults.teleport_save_history = false`.
 - **Child environment hygiene**: `supervisor.rs` constructs agent environments strictly from core POSIX variables plus per-agent `env_allowlist` keys, and sets `NO_BROWSER=1` so remote headless agents never hang waiting for a GUI browser.
 - **Teleport & Mesh Path Confinement**:
   - `RemoteFsRead`, `RemoteFsWrite`, `RemoteFsList`, and `RemoteFsSearch` canonicalize paths and restrict access to the session workspace (plus explicit `additional_directories`), blocking `../` traversal escapes.

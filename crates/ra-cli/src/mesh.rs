@@ -10,7 +10,7 @@ use ra_acp::{
 use ra_config::{AgentCatalogEntry, AppConfig};
 use ra_proto::{
     AcpProtocolPreference, DaemonRequest, DaemonResponse, NormalizedSessionEvent, PermissionMode,
-    SequencedEvent, SshBackendKind,
+    SshBackendKind,
 };
 use ra_ssh::SshBridgeProcess;
 use serde::Serialize;
@@ -781,6 +781,8 @@ pub struct MeshRunParams {
     pub inline_mode: bool,
     pub ssh_backend: SshBackendKind,
     pub config_path: Option<PathBuf>,
+    pub save_history: bool,
+    pub history_dir: PathBuf,
 }
 
 /// Launch a Multi-Host Mesh session where one local agent operates concurrently across
@@ -875,6 +877,23 @@ pub async fn run_mesh_session(cfg: &AppConfig, params: MeshRunParams) -> anyhow:
             })?,
     );
     let mesh_sid = Uuid::now_v7();
+    let recorder = crate::teleport_history::open_optional(
+        params.save_history,
+        crate::teleport_history::TeleportHistoryParams {
+            dir: params.history_dir,
+            mode: crate::teleport_history::LocalSessionMode::Mesh,
+            session_id: mesh_sid,
+            upstream_session_id: Some(handle.upstream_session_id.clone()),
+            agent_id: params.agent.id.clone(),
+            host_alias: router.mount_summary_label(),
+            remote_hostname: None,
+            workspace: router.primary_workspace(),
+            git_branch: None,
+            worktree: None,
+        },
+        params.json_mode,
+        "mesh",
+    );
 
     if params.use_tui && !params.json_mode {
         let mount_count = router.mount_count();
@@ -897,6 +916,7 @@ pub async fn run_mesh_session(cfg: &AppConfig, params: MeshRunParams) -> anyhow:
                 ev_rx,
                 shadow_dir,
                 router,
+                recorder.clone(),
             )?;
 
         let config = ra_tui::bridge::RemoteTuiConfig {
@@ -914,21 +934,31 @@ pub async fn run_mesh_session(cfg: &AppConfig, params: MeshRunParams) -> anyhow:
         if let Ok(owned) = Arc::try_unwrap(handle) {
             owned.close().await;
         }
+        let exit_reason = if tui_result.is_ok() {
+            "user_exit"
+        } else {
+            "error"
+        };
+        crate::teleport_history::finalize_and_report(
+            recorder.as_deref(),
+            exit_reason,
+            params.json_mode,
+            "mesh",
+        );
         return tui_result;
     }
 
+    let emitter = Arc::new(crate::teleport_history::PlainHistoryEmitter::new(
+        recorder.clone(),
+    ));
     let handle_ev = Arc::downgrade(&handle);
     let json_mode = params.json_mode;
+    let emitter_ev = Arc::clone(&emitter);
     let ev_task = tokio::spawn(async move {
-        let mut seq = 0u64;
         while let Some(ev) = ev_rx.recv().await {
-            seq += 1;
-            let wrapped = SequencedEvent {
-                session_id: mesh_sid,
-                seq,
-                timestamp_ms: 0,
-                event: ev.clone(),
-            };
+            let wrapped = emitter_ev
+                .wrap_and_record_agent_event(mesh_sid, ev.clone())
+                .await;
             render_event(&wrapped, json_mode);
             if let NormalizedSessionEvent::PermissionRequested {
                 approval_id,
@@ -945,17 +975,49 @@ pub async fn run_mesh_session(cfg: &AppConfig, params: MeshRunParams) -> anyhow:
     });
 
     let mut one_shot_stop: Option<String> = None;
+    let mut one_shot_err: Option<anyhow::Error> = None;
+    let exit_reason;
     if let Some(prompt_text) = params.one_shot_prompt {
-        one_shot_stop = Some(handle.send_prompt(prompt_text).await?);
+        emitter.record_user_prompt(&prompt_text).await;
+        match handle.send_prompt(prompt_text).await {
+            Ok(reason) => {
+                emitter.record_turn_completed(&reason).await;
+                one_shot_stop = Some(reason);
+                exit_reason = "one_shot_completed";
+            }
+            Err(err) => {
+                emitter.record_error_notice(&err.to_string()).await;
+                exit_reason = "error";
+                one_shot_err = Some(err.into());
+            }
+        }
     } else {
         println!("[mesh] ready (type prompts, `/mounts`, `/diff`, `/cancel`, or `/quit`)");
         let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-        while let Ok(Some(line)) = stdin.next_line().await {
+        loop {
+            let line = tokio::select! {
+                res = stdin.next_line() => match res {
+                    Ok(Some(l)) => l,
+                    Ok(None) | Err(_) => {
+                        exit_reason = "eof";
+                        break;
+                    }
+                },
+                sig = tokio::signal::ctrl_c() => {
+                    if sig.is_ok() {
+                        exit_reason = "interrupted";
+                        handle.cancel();
+                        break;
+                    }
+                    continue;
+                }
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed == "/quit" || trimmed == "/exit" {
+            if trimmed == "/quit" || trimmed == "/exit" || trimmed == "/detach" {
+                exit_reason = "user_exit";
                 break;
             }
             if trimmed == "/cancel" {
@@ -976,14 +1038,19 @@ pub async fn run_mesh_session(cfg: &AppConfig, params: MeshRunParams) -> anyhow:
                 }
                 continue;
             }
+            emitter.record_user_prompt(trimmed).await;
             match handle.send_prompt(trimmed.to_string()).await {
                 Ok(reason) => {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    emitter.record_turn_completed(&reason).await;
                     if !params.json_mode {
                         println!("\n[mesh] turn completed ({reason})");
                     }
                 }
-                Err(err) => eprintln!("[mesh] prompt error: {err}"),
+                Err(err) => {
+                    emitter.record_error_notice(&err.to_string()).await;
+                    eprintln!("[mesh] prompt error: {err}");
+                }
             }
         }
     }
@@ -996,6 +1063,15 @@ pub async fn run_mesh_session(cfg: &AppConfig, params: MeshRunParams) -> anyhow:
         && !params.json_mode
     {
         println!("\n[mesh] turn completed ({stop_reason})");
+    }
+    crate::teleport_history::finalize_and_report(
+        recorder.as_deref(),
+        exit_reason,
+        params.json_mode,
+        "mesh",
+    );
+    if let Some(err) = one_shot_err {
+        return Err(err);
     }
     Ok(())
 }

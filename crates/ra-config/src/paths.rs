@@ -64,6 +64,13 @@ impl AppPaths {
             .join(session_id)
     }
 
+    /// Directory for locally persisted `--teleport` and `mesh` session transcripts
+    /// (`~/.local/state/remote-agents/teleport-sessions`).
+    #[must_use]
+    pub fn teleport_sessions_dir(&self) -> PathBuf {
+        self.state_dir.join("teleport-sessions")
+    }
+
     /// Context state file path, optionally scoped by `REMOTE_AGENTS_PROFILE`.
     #[must_use]
     pub fn context_file(&self, profile: Option<&str>) -> PathBuf {
@@ -104,4 +111,22 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
 #[must_use]
 pub fn remote_daemon_bin_path(version: &str) -> String {
     format!("$HOME/.local/share/remote-agents/bin/remote-agentsd-{version}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn teleport_sessions_dir_is_under_state_dir() {
+        let paths = AppPaths {
+            config_file: PathBuf::from("/tmp/cfg/config.toml"),
+            state_dir: PathBuf::from("/tmp/state/remote-agents"),
+            data_dir: PathBuf::from("/tmp/data/remote-agents"),
+        };
+        assert_eq!(
+            paths.teleport_sessions_dir(),
+            PathBuf::from("/tmp/state/remote-agents/teleport-sessions")
+        );
+    }
 }

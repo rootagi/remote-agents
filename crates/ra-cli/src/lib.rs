@@ -10,6 +10,7 @@ pub mod orchestrator;
 pub mod race;
 pub mod secrets;
 pub mod teleport;
+pub mod teleport_history;
 pub mod tui;
 pub mod ui;
 
