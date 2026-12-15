@@ -8,6 +8,17 @@ For every new version (`vX.Y.Z`), `./scripts/append-changelog.sh <version>` (and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+### Added
+- **Automatic Local Transcript Persistence (`--teleport` & `mesh`)**:
+  - Added `TeleportHistoryRecorder` (`crates/ra-cli/src/teleport_history.rs`) to stream `SequencedEvent`s incrementally to private (`0700` dir / `0600` file) `.jsonl` transcripts under `~/.local/state/remote-agents/teleport-sessions/` (`AppPaths::teleport_sessions_dir()`), preserving history across crashes, `Ctrl+C`, and dropped terminals without writing any conversation history to the SSH host.
+  - Automatically renders a standalone sibling `.md` transcript on session exit (`/exit`, `/quit`, `/detach`, `Ctrl+D`, `Ctrl+C`, or one-shot completion), cleans up empty 0-turn sessions, and prints the saved Markdown path when not in `--json` mode.
+  - Wired into both fullscreen TUI mode (`LocalAcpTuiTransport::new_teleport` & `new_mesh`) and plain streaming mode (`PlainHistoryEmitter` in `teleport.rs` and `mesh.rs`) with prompt-echo deduplication and `IdentityBundleRefreshed` exclusion.
+  - Added `defaults.teleport_save_history` (default `true`) and `defaults.teleport_history_dir` in `ra-config`, plus per-run `--no-save-history` and `--save-history-dir <DIR>` CLI flags on `start`, `run`, and `mesh`.
+  - Added local transcript management commands: `remote-agents sessions --local [--host <ALIAS>]`, `remote-agents sessions prune --local [--older-than-days N] [--keep N]`, `remote-agents session prune --local`, and `remote-agents session export <ID> [-o <PATH|->]`.
+- **Documentation**: Documented local transcript storage, privacy guarantees, config options, and CLI flags/commands in `README.md`, `docs/CONFIGURATION.md`, and `docs/SECURITY.md`.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added
@@ -51,6 +62,7 @@ For every new version (`vX.Y.Z`), `./scripts/append-changelog.sh <version>` (and
   - Local IDE stdio ACP bridge (`remote-agents acp`), headless CI runner (`remote-agents exec --verify --auto-undo-on-fail`), Multi-Host Mesh (`remote-agents mesh --mount`), Parallel Worktree Race Arena (`remote-agents race`), and Pocket Mission Control mobile gateway (`remote-agents gateway`).
   - Unified fullscreen `ratatui` TUI across remote, teleport, mesh, and race sessions.
 
-[Unreleased]: https://github.com/rootagi/remote-agents/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/rootagi/remote-agents/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/rootagi/remote-agents/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rootagi/remote-agents/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/rootagi/remote-agents/releases/tag/v0.1.0
